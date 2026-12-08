@@ -4,13 +4,14 @@ local common = require "core.common"
 local style  = require "core.style"
 local config  = require "core.config"
 
-local gdb = {
-  running_program = nil,
-  command_queue = { },
-  breakpoints = { },
-  debugger_stopped = nil,
-  debugger_completed = nil
+-- this module is written in such a way that an additional scripting debugger can be placed within gdb as an "scripting" debugger
+-- the "native" debugger is gdb itself.
+local gdb = { 
+  native = {}, 
+  scripting = config.plugins.debugger.scripting and require(config.plugins.debugger.scripting) 
 }
+gdb.__index = gdb
+gdb.native.__index = gdb.native
 
 local function chomp(str)
   return str:gsub("[\n\r]+$", "")
@@ -102,209 +103,217 @@ local function gdb_parse_status_line(line)
   end
 end
 
-function gdb:cmd(command, on_finish)
-  table.insert(self.command_queue, { command, on_finish })
-  if self.running_thread and core.threads[self.running_thread] then
-    coroutine.resume(core.threads[self.running_thread].cr)
-  end
+
+function gdb:relevant(path) 
+  if not path then path = self.stack_frame and self.stack_frame[1] end
+  return self.scripting and self.scripting:should_engage(path) and self.scripting or self.native 
 end
 
+-- generic methods
 function gdb:should_engage(path) return true end
-function gdb:step_into(on_done)  self:cmd("step", on_done) end
-function gdb:step_over(on_done)  self:cmd("next", on_done) end
-function gdb:step_out(on_done)   self:cmd("finish", on_done) end
-function gdb:continue(on_done)   self:cmd("cont", on_done) self.stack = nil end
-function gdb:halt(on_done)       self.running_program:interrupt() end
-function gdb:terminate(on_done)  self.running_program:terminate() end
-function gdb:frame(idx, on_done)   self:cmd("f " .. idx, on_done) end
-function gdb:skip_file(file, on_done) self:cmd("skip -gfi " .. file, on_done) end
+function gdb:step_into() return self:relevant():step_into() end
+function gdb:step_over() return self:relevant():step_over() end
+function gdb:step_out()  return self:relevant():step_out() end
+function gdb:continue()  local path = self.stack_frame and self.stack_frame[1] self.stack_frame = nil return self:relevant(path):continue() end
+function gdb:frame(idx) return self:relevant():frame(idx) end
+function gdb:skip_file(file) return self:relevant():skip_file(file) end
+function gdb:add_breakpoint(path, line) return self:relevant(path):add_breakpoint(path, line) end
+function gdb:remove_breakpoint(path, line) return self:relevant(path):remove_breakpoint(path, line) end
+function gdb:print(expr) return self:relevant():print(expr) end
+function gdb:stacktrace() return self:relevant():stacktrace() end
+-- these are the only two that can be called when we are not stopped
+function gdb:halt()      return self:relevant():halt() end
+function gdb:terminate() return self.native:terminate() end
+-- specific gdb internals
 
-
-function gdb:add_breakpoint(path, line, on_done)
-  self:cmd("b " .. path .. ":" .. line, function(type, category, attributes)
-    if attributes["bkpt"] then
-      self.breakpoints[path .. ":" .. line] = tonumber(attributes["bkpt"]["number"])
-      if on_done then on_done() end
-    end
-  end)
-end
-
-function gdb:remove_breakpoint(path, line, on_done)
-  if self.breakpoints[path .. ":" .. line] then self:cmd("d " .. self.breakpoints[path .. ":" .. line], function()
-    if on_done then on_done() end
-  end) end
-  self.breakpoints[path .. ":" .. line] = nil
-end
-
-
-function gdb:print(expr, on_finish)
-  self:cmd("p " .. expr, function(t, category, result)
-    if result and type(result) == "table" then
-      local equals = result[1] and result[1]:find("=")
-      if equals then
-        on_finish(result[1]:sub(equals+1))
-      else
-        on_finish(result[1])
-      end
-    else
-        on_finish(result)
-    end
-  end)
-end
-
-function gdb:variable(variable, on_finish)
-  self:print(variable, function(result)
-    on_finish(result and result:gsub("\\n$", ""))
-  end)
-end
-
-function gdb:stacktrace(on_finish)
-  self:cmd("backtrace", function(type, category, frames)
-    local stack = { }
-    for i,v in ipairs(frames) do
-      local str = string.gsub(v, "[%xx]+ in ", "")
-      local s,e = str:find(" at ")
-      if not s then
-        s,e = str:find(" from ")
-      end
-      if s then
-        local _, _, n, func, args = string.find(str:sub(1, s-1), "#(%d+)%s+(%S+) (.+)")
-        local _, _, file, line = string.find(str:sub(e + 1), "([^:]+):?(%d*)")
-        table.insert(stack, { func, args, file:gsub("\\n", ""), line and tonumber(line) })
-      end
-    end
-    on_finish(stack)
-  end)
-end
-
-function gdb:instruction(on_finish)
-  if self.stack_frame then
-    on_finish(table.unpack(self.stack_frame))
-  end
-end
-
-
-function gdb:loop()
-  local out = self.running_program and self.running_program:read_stderr()
-  if out and out ~= "" then 
-    self.saved_stderr = self.saved_stderr .. out
+function gdb.native.new(parent) return setmetatable({ parent = parent, stderr = "", stdout = "", breakpoints = {} }, gdb.native) end
+function gdb.native:check_result()
+  local stderr = self.parent.running_program and self.parent.running_program:read_stderr()
+  if stderr and stderr ~= "" then 
+    self.stderr = self.stderr .. stderr
     while true do
-      local s,e = self.saved_stderr:find("\n")
+      local s,e = self.stderr:find("\n")
       if not s then break end
-      self.debugger_out(self.saved_stderr:sub(1, s - 1), "stderr")
-      self.saved_stderr = self.saved_stderr:sub(e + 1)
+      self.parent.out(self.stderr:sub(1, s - 1), "stderr")
+      self.stderr = self.stderr:sub(e + 1)
     end
   end
-  local result = self.running_program and self.running_program:read_stdout()
-  if result == nil then return false end
-  if #result > 0 then
-    self.saved_result = self.saved_result .. result
-    if config.plugins.debugger.debug then io.open("debugger.out", "ab"):write(result):close() end
-    while #self.saved_result > 0 do
-      local newline = self.saved_result:find("\n")
-      if not newline then break end
-      local line = self.saved_result:sub(1, newline-1)
-      local type, category, attributes = gdb_parse_status_line(line)
-      self.saved_result = self.saved_result:sub(newline + 1)
-      if type == "*" then
-        if category == "stopped" then
-          if attributes.reason == "exited-normally" or attributes.reason == "exited" then
-            self.debugger_completed()
-            self:cmd("quit")
-          elseif attributes.reason == "end-stepping-range" and attributes.frame and attributes.frame.file and attributes.frame.line then
-            self.stack_frame = {
-              attributes.frame.file,
-              tonumber(attributes.frame.line),
-              attributes.frame.func
-            }
-            self.debugger_stopped()
-          else
-            if attributes.frame and attributes.frame.file and attributes.frame.line then
-              self.stack_frame = {
-                attributes.frame.file,
-                tonumber(attributes.frame.line),
-                attributes.frame.func
-              }
-            end
-            self.debugger_stopped()
-            self.accumulator = {}
-          end
-        end
-      elseif type == "^" then
-        if (category == "done" or category == "error") and self.waiting_on_result then
-          self.waiting_on_result(type, category, category == "error" and attributes["msg"] or self.accumulator)
-          self.waiting_on_result = nil
-          self.accumulator = {}
-        end
-      elseif type == "~" then
-        table.insert(self.accumulator, category)
-      elseif type == "=" and self.waiting_on_result then
-        self.waiting_on_result(type, category, attributes)
-        self.waiting_on_result = nil
-      elseif type == "=" then
-      elseif type == "&" then
-      else
-        if not line:find("^%(gdb%)") then
-          self.debugger_out(line, "stdout")
+  if self.parent.running_program then
+    local stdout = self.parent.running_program:read_stdout()
+    if stdout == nil then return false end
+    if #stdout > 0 then
+      self.stdout = self.stdout .. stdout
+    end
+    local s,e = self.stdout:find("\n%(gdb%)")
+    if s then
+      local output = self.stdout:sub(1, s)
+      self.stdout = self.stdout:sub(e + 1)
+      local result = { info = {}, type = "gdb" }
+      for line in output:gmatch("(.-)\n") do
+        local type, category, attributes = gdb_parse_status_line(line)
+        if type == "*" then -- state change
+          result.state = category
+          result.details = attributes
+        elseif type == "~" then
+          table.insert(result.info, category)
+        elseif type == "^" and category == "error" then
+          result.error = attributes.msg and attributes.msg or true
+        elseif type == "=" and not result.details then
+          result.details = attributes
         end
       end
+      if result.state == "stopped" and result.details and result.details.reason and result.details.reason:find("exited") then
+        self.parent.running_program:write("quit\n")
+        self.parent.running_program:close_stream(0)
+        local status
+        while not status do
+          status = self.parent.running_program:returncode()
+          if not status then coroutine.yield(0.1) end
+        end
+        core.log_quiet("Debugger finished, exit code %d.", status or -1)
+        return false
+      end
+      return result, output
     end
   end
-  if not self.waiting_on_result and #self.command_queue > 0 then
-    self.accumulator = {}
-    if self.running_program:write(self.command_queue[1][1] .. "\n") then
-      if self.command_queue[1][2] then
-        self.waiting_on_result = self.command_queue[1][2]
-      end
-      table.remove(self.command_queue, 1)
+  return nil
+end
+
+function gdb.native:yield_until_result()
+  while true do
+    local result = self:check_result()
+    if result then return result end
+    coroutine.yield(0.1)
+  end
+end
+
+function gdb.native:cmd(command)
+  self.parent.running_program:write(command .. "\n")
+  local result, output = self:yield_until_result() -- specifically the top level one because scripting could affect this
+  return result
+end
+function gdb.native:should_engage(path) return true end
+function gdb.native:step_into()  return self:cmd("step") end
+function gdb.native:step_over()  return self:cmd("next") end
+function gdb.native:step_out()   return self:cmd("finish") end
+function gdb.native:continue()   return self:cmd("cont") end
+function gdb.native:frame(idx)   return self:cmd("f " .. idx) end
+function gdb.native:skip_file(file) return self:cmd("skip -gfi " .. file) end
+function gdb.native:add_breakpoint(path, line)
+  local result = self:cmd("b " .. path .. ":" .. line)
+  if result.details and result.details.bkpt then
+    if not self.breakpoints[path] then self.breakpoints[path] = {} end
+    self.breakpoints[path][line] = tonumber(result.details["bkpt"]["number"])
+  end
+end
+function gdb.native:remove_breakpoint(path, line)
+  local bp = self.breakpoints[path] and self.breakpoints[path][line]
+  if bp then
+    self.breakpoints[path][line] = nil
+    return self:cmd("d " .. bp)
+  end
+end
+function gdb.native:print(expr)
+  local result = self:cmd("p " .. expr)
+  if not result or #result.info == 0 then return nil end
+  local equals = result.info[1] and result.info[1]:find("=")
+  if equals then
+    return (result.info[1]:sub(equals+1))
+  else
+    return (result.info[1])
+  end
+end
+function gdb.native:parse_stacktrace(result)
+  local stack = { }
+  for i,v in ipairs(result.info) do
+    local str = string.gsub(v, "[%xx]+ in ", "")
+    local s,e = str:find(" at ")
+    if not s then
+      s,e = str:find(" from ")
+    end
+    if s then
+      local _, _, n, func, args = string.find(str:sub(1, s-1), "#(%d+)%s+(%S+) (.+)")
+      local _, _, file, line = string.find(str:sub(e + 1), "([^:]+):?(%d*)")
+      table.insert(stack, { func or "??", args or "??", file:gsub("\\n", ""), line and tonumber(line) })
     end
   end
-  coroutine.yield(config.plugins.debugger.interval)
-  return true
+  return stack
+end
+function gdb.native:stacktrace() return self:parse_stacktrace(self:cmd("backtrace")) end
+
+-- these are the only two that can be called when we are not stopped
+function gdb.native:name() return "gdb" end
+function gdb.native:halt() self.parent.running_program:interrupt() end
+function gdb.native:terminate() self.parent.running_program:terminate() end
+-- end specific scriptings
+
+function gdb:name() return self.stack_frame and self:relevant():name() end
+
+function gdb:instruction()
+  return self.stack_frame and table.unpack(self.stack_frame)
 end
 
-local build = require "plugins.build"
-local function start(gdb, program_or_terminal, arguments, started, stopped, completed, out)
-  gdb.debugger_started = started
-  gdb.debugger_stopped = stopped
-  gdb.debugger_completed = completed
-  gdb.debugger_out = out
-  gdb.running_thread = core.add_thread(function()
-    if type(program_or_terminal) == "string" then
-      local args = { "gdb", "-q", "-nx", "--interpreter=mi3", "--args", core.root_project():absolute_path(program_or_terminal), table.unpack(arguments) }
-      core.log_quiet("Running " .. table.concat(args, " "))
-      gdb.running_program = process.start(args, { cwd = core.root_project().path })
-      gdb.waiting_on_result = function(type, category, attributes)
-        gdb:cmd("set filename-display absolute")
-        gdb:cmd("set breakpoint pending on")
-        gdb.debugger_started()
-        gdb:cmd("run")
+function gdb:start_arguments(program, arguments, options)
+  local args = { "gdb", "-q", "-nx", "--interpreter=mi3", "--args", core.root_project():absolute_path(program), table.unpack(arguments) }
+  if not options then options = {} end
+  options.cwd = core.root_project().path
+  if self.scripting and self.scripting.modify_start_arguments then args, options = self.scripting:modify_start_arguments(args, options) end
+  return args, options
+end
+
+function gdb:prestart_commands()
+  self.native:cmd("set filename-display absolute")
+  self.native:cmd("set breakpoint pending on")
+  if self.internal and self.internal.prestart_commands then self.internal:prestart_commands() end
+end
+
+function gdb.new(program_or_terminal, arguments, out)
+  local self = setmetatable({
+    running_program = nil,
+    command_queue = { },
+    breakpoints = { },
+    out = out
+  }, gdb)  
+  self.native = gdb.native.new(self)
+  self.scripting = gdb.scripting and gdb.scripting.new(self)
+  if type(program_or_terminal) == "string" then
+    local args, options = gdb:start_arguments(program_or_terminal, arguments)
+    core.log_quiet("Running " .. table.concat(args, " "))
+    self.running_program = process.start(args, options)
+  else
+    core.log_quiet("Attaching debugger to terminal...")
+    self.running_program = program_or_terminal
+  end
+  self.native:yield_until_result() -- get debug info
+  self.native:cmd("start") -- this should set a temporary breakpoint on main
+  self.native:yield_until_result() -- wait until we hit that breakpoint, then we're ready to go
+  self:prestart_commands()
+  return self
+end
+
+function gdb:yield_until_result() 
+  while true do
+    local result = (self.scripting and self.scripting:check_result())
+    if not result then result = self.native:check_result() end
+    if result ~= nil then 
+      if type(result) == 'table' then
+        if result.type == "gdb" and result.state == "stopped" and result.details then
+          self.stack_frame = {
+            result.details.frame.file,
+            tonumber(result.details.frame.line),
+            result.details.frame.func
+          }
+        elseif result.type == "lua" and result.source then
+          self.stack_frame = { result.source, result.line }
+        end
       end
-    else
-      gdb.running_program = program_or_terminal
-      gdb:cmd("set filename-display absolute")
-      gdb:cmd("set breakpoint pending on")
-      gdb.debugger_started()
-      gdb:cmd("run")
+      return result 
     end
-    gdb.saved_result = ""
-    gdb.saved_stderr = ""
-    gdb.accumulator = {}
-    while gdb:loop() do end
-    local status = gdb.running_program:returncode()
-    core.log_quiet("Debugger finished.")
-    gdb.running_program = nil
-    gdb.running_thread = nil
-  end)
+    coroutine.yield(0.01)
+  end
 end
+function gdb.run(program, arguments, out) return gdb.new(program, arguments, out) end
+function gdb.attach(terminal, out)  return gdb.new(terminal, nil, out) end
 
-function gdb:start(program, arguments, started, stopped, completed, out)
-  return start(self, program, arguments, started, stopped, completed, out)
-end
-
-
-function gdb:attach(terminal, started, stopped, completed, out)
-  start(self, terminal, nil, started, stopped, completed, out)
-end
 
 return gdb

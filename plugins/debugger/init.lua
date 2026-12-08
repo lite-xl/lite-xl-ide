@@ -80,7 +80,7 @@ Any other state transitions are illegal, and will throw an error.
 
 The backend has the following functions:
 
-* `variable(name, callback)`
+* `print(name, callback)`
 * `stacktrace(callback)`
 * `status(callback)`
 * `instruction(callback)`
@@ -186,6 +186,7 @@ config.plugins.debugger = common.merge({
   drawer_size = 200,
   hover_time_watch = 0.5,
   time_to_trigger_uninteractable_background = 0.1,
+  backend = nil, -- set this to force a particular backend
   skip_files = { 
     "/usr/include/*",
     "/usr/include/*/*",
@@ -198,7 +199,7 @@ for i,v in ipairs(config.plugins.debugger.skip_files) do table.insert(model.skip
 
 local function jump_to_file(file, line)
   -- Check to see if the file is in the project. If it is, open it, and go to the line.
-  if file and system.get_file_info(file) then
+  if file and system.get_file_info(file) and (not file:find("%.so[%.%d]*$") and not file:find("%.dll[%.%d]$")) then
     local view = core.root_view:open_doc(core.open_doc(file))
     if line then
       view:scroll_to_line(line, true, true)
@@ -217,7 +218,8 @@ function debugger:refresh()
     local frame = frames[1]
     for i,v in ipairs(frames) do
       local func, args, file, line = table.unpack(v)
-      if system.get_file_info(file) then
+      local path = core.root_project():absolute_path(file)
+      if core.root_project():get_file_info(path) then
         frame = v
         break
       end
@@ -313,7 +315,7 @@ function DocView:update()
     local token, line1, col1, line2, col2 = debugger:get_hovering_token(self, line, col)
     if token then
       if #token > 0 and not self.watch_token then
-        model:variable(token, function(result)
+        model:print(token, function(result)
           self.watch_hover_value = result
         end)
       end
@@ -445,7 +447,7 @@ function DebuggerWatchResultView:refresh(idx)
   for i = 1, #lines do
     if not idx or idx == i then
       if lines[i]:find("%S") and model.state == "stopped" then
-        model:variable(lines[i]:gsub("\n$", ""), function(value)
+        model:print(lines[i]:gsub("\n$", ""), function(value)
           self.doc:remove(i, 1, i, self.doc.lines[i] and #self.doc.lines[i] or 1)
           self.doc:insert(i, 1, (value or "undefined") .. (i == #self.doc.lines and "\n" or ""))
         end)
@@ -520,7 +522,9 @@ function DebuggerStackView:set_stack(stack)
   self.active_frame = 1
   for i,v in ipairs(stack) do
     local func, args, file, line = table.unpack(v)
-    if core.root_project():get_file_info(file) then
+    local path = core.root_project():absolute_path(file)
+    if core.root_project():get_file_info(path) and (not file:find("%.so[%.%d]*$") and not file:find("%.dll[%.%d]$")) then
+      jump_to_file(path, line)
       self.active_frame = i
       model:frame(i - 1)
       break
@@ -643,7 +647,7 @@ core.add_thread(function()
     }
     local size = (h - style.padding.y * 2) / 2
     renderer.draw_rect(x, y  + (h - size) / 2, size, size, color[model.state] or style.dim)
-    local nx = common.draw_text(style.font, style.text, model.state, "left", x + size + style.padding.x / 2, y, nil, h)
+    local nx = common.draw_text(style.font, style.text, model.state .. (model:name() and " (" .. model:name() .. ")" or ""), "left", x + size + style.padding.x / 2, y, nil, h)
     return nx - x
   end
 end)
@@ -689,7 +693,7 @@ end, {
       else
         print(line)
       end
-    end)
+    end, config.plugins.debugger.backend)
   end
 })
 
