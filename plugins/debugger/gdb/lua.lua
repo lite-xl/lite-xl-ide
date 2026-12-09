@@ -74,33 +74,41 @@ function luadebug:check_result()
     end
   end
   local result = self.client and self.client:recv() or nil
-  print("JSON", libluadebug.json.encode(result))
   if result then
     if type(result) == 'string' then result = json.decode(result) result.type = "lua" end
-    if result.event == "line" then
-      if result.change then
+    if result then print("RESULT STATE", result.state) end
+    if result.state == "paused" then
+      if result.context ~= self.saved_context then
         self.saved_lua_stack = nil
+        self.saved_context = result.context
       elseif self.saved_lua_stack and result.source then
         self.saved_lua_stack[1] = { self.saved_lua_stack[1][1], self.saved_lua_stack[1][2], result.source, result.line }
       end
-    elseif result.event == "end" then -- end stepping, return control to gdb by stepping out up to the most recent lua_p?callk?
+    elseif result.state == "transition" then -- returning control to gdb
       self.saved_lua_stack = nil
+      self.saved_context = nil
       self.saved_gdb_stacktrace = nil
       self.parent.native:halt()
       self.parent.native:yield_until_result()
-      local most_recent_pcallk = 1
-      while true do
-        self.parent.native:step_out()
-        if most_recent_pcallk == 1 then
-          self.client:cont()
+      if not result['function'] then -- returning from; stepping out up to the most recent lua_p?callk?
+        local most_recent_pcallk = 1
+        while true do
+          self.parent.native:step_out()
+          if most_recent_pcallk == 1 then
+            self.client:cont()
+          end
+          local result = self.parent.native:yield_until_result()
+          if result and result.state ~= "stopped" then return result end
+          if result and result.state == "stopped" and result.details.frame.func:match("lua_p?callk?") then break end
+          most_recent_pcallk = most_recent_pcallk + 1
         end
-        local result = self.parent.native:yield_until_result()
-        if result and result.state ~= "stopped" then return result end
-        if result and result.state == "stopped" and result.details.frame.func:match("lua_p?callk?") then break end
-        most_recent_pcallk = most_recent_pcallk + 1
+        self.parent.native:step_out()
+        return self.parent.native:yield_until_result()
+      else -- stepping into; adding a temporary breakpoint to the function at the specified address
+        self.parent.native:cmd("tbreak *" .. result['function'])
+        self.parent.native:continue()
+        self.client:cont()
       end
-      self.parent.native:step_out()
-      return self.parent.native:yield_until_result()
     else
       self.saved_lua_stack = nil
     end
