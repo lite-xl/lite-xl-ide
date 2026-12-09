@@ -13,8 +13,8 @@ function luadebug:should_engage(path) return path and path:find("%.lua$") end
 function luadebug:step_into() self.client:step_into() return self:check_result() end
 function luadebug:step_over() self.client:step_over() return self:check_result() end
 function luadebug:step_out() self.client:step_out() return self:check_result() end
-function luadebug:continue() print("WAT CONT") self.client:cont() end
-function luadebug:halt() self.client:interrupt() end
+function luadebug:continue() self.client:continue() end
+function luadebug:halt() self.client:interrupt() return self:check_result() end
 function luadebug:terminate() self.client:terminate() end
 function luadebug:frame(idx) self.frame_index = idx end
 function luadebug:skip_file(file)  end
@@ -29,7 +29,6 @@ function luadebug:stacktrace()
   end
   if not self.saved_gdb_stacktrace then
     self.parent.native:halt()
-    self.parent.native:yield_until_result()
     self.saved_gdb_stacktrace = self.parent.native:stacktrace()
     self.parent.native:continue()
   end
@@ -76,7 +75,6 @@ function luadebug:check_result()
   local result = self.client and self.client:recv() or nil
   if result then
     if type(result) == 'string' then result = json.decode(result) result.type = "lua" end
-    if result then print("RESULT STATE", result.state) end
     if result.state == "paused" then
       if result.context ~= self.saved_context then
         self.saved_lua_stack = nil
@@ -89,13 +87,12 @@ function luadebug:check_result()
       self.saved_context = nil
       self.saved_gdb_stacktrace = nil
       self.parent.native:halt()
-      self.parent.native:yield_until_result()
       if not result['function'] then -- returning from; stepping out up to the most recent lua_p?callk?
         local most_recent_pcallk = 1
         while true do
           self.parent.native:step_out()
           if most_recent_pcallk == 1 then
-            self.client:cont()
+            self.client:continue()
           end
           local result = self.parent.native:yield_until_result()
           if result and result.state ~= "stopped" then return result end
@@ -103,12 +100,12 @@ function luadebug:check_result()
           most_recent_pcallk = most_recent_pcallk + 1
         end
         self.parent.native:step_out()
-        return self.parent.native:yield_until_result()
       else -- stepping into; adding a temporary breakpoint to the function at the specified address
         self.parent.native:cmd("tbreak *" .. result['function'])
         self.parent.native:continue()
-        self.client:cont()
+        self.client:continue()
       end
+      return self.parent.native:yield_until_result()
     else
       self.saved_lua_stack = nil
     end

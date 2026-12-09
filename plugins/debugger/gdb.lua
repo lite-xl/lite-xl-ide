@@ -22,7 +22,7 @@ local function gdb_parse_string(str)
   while offset ~= nil do
     offset = str:find('"', offset+1)
     if offset and str:sub(offset - 1, offset - 1) ~= "\\" then
-      return str:sub(1, offset - 1):gsub("\\\"", "\""), offset + 1
+      return str:sub(1, offset - 1):gsub("\\\"", "\""):gsub("\\n", "\n"), offset + 1
     end
   end
 end
@@ -127,7 +127,7 @@ function gdb:terminate() return self.native:terminate() end
 -- specific gdb internals
 
 function gdb.native.new(parent) return setmetatable({ parent = parent, stderr = "", stdout = "", breakpoints = {} }, gdb.native) end
-function gdb.native:check_result()
+function gdb.native:check_result(command)
   local stderr = self.parent.running_program and self.parent.running_program:read_stderr()
   if stderr and stderr ~= "" then 
     self.stderr = self.stderr .. stderr
@@ -142,6 +142,7 @@ function gdb.native:check_result()
     local stdout = self.parent.running_program:read_stdout()
     if stdout == nil then return false end
     if #stdout > 0 then
+      print("STDOUT", stdout)
       self.stdout = self.stdout .. stdout
     end
     local s,e = self.stdout:find("\n%(gdb%)")
@@ -160,6 +161,8 @@ function gdb.native:check_result()
           result.error = attributes.msg and attributes.msg or true
         elseif type == "=" and not result.details then
           result.details = attributes
+        elseif type == "&" and category then
+          result.command = category:gsub("\n$", "")
         end
       end
       if result.state == "stopped" and result.details and result.details.reason and result.details.reason:find("exited") then
@@ -173,31 +176,31 @@ function gdb.native:check_result()
         core.log_quiet("Debugger finished, exit code %d.", status or -1)
         return false
       end
-      return result, output
+      if not command or result.command == command then return result, output end
     end
   end
   return nil
 end
 
-function gdb.native:yield_until_result()
+function gdb.native:yield_until_result(command)
   while true do
-    local result = self:check_result()
-    if result then return result end
+    local result, output = self:check_result(command)
+    if result then return result, output end
     coroutine.yield(0.1)
   end
 end
 
 function gdb.native:cmd(command)
   self.parent.running_program:write(command .. "\n")
-  local result, output = self:yield_until_result() -- specifically the top level one because scripting could affect this
-  return result
+  local result, output = self:yield_until_result(command) -- specifically the top level one because scripting could affect this
+  return result, output
 end
 function gdb.native:should_engage(path) return true end
 function gdb.native:step_into()  return self:cmd("step") end
 function gdb.native:step_over()  return self:cmd("next") end
 function gdb.native:step_out()   return self:cmd("finish") end
-function gdb.native:continue()   return self:cmd("cont") end
-function gdb.native:frame(idx)   return self:cmd("f " .. idx) end
+function gdb.native:continue() self.saved_stacktrace = nil self.saved_frame = nil return self:cmd("cont") end
+function gdb.native:frame(idx) if idx ~= self.saved_frame then self.saved_frame = idx  return self:cmd("f " .. idx) end end
 function gdb.native:skip_file(file) return self:cmd("skip -gfi " .. file) end
 function gdb.native:add_breakpoint(path, line)
   local result = self:cmd("b " .. path .. ":" .. line)
@@ -223,7 +226,10 @@ function gdb.native:print(expr)
     return (result.info[1])
   end
 end
-function gdb.native:parse_stacktrace(result)
+
+function gdb.native:stacktrace() 
+  if self.saved_stacktrace then return self.saved_stacktrace end
+  local result = self:cmd("backtrace")
   local stack = { }
   for i,v in ipairs(result.info) do
     local str = string.gsub(v, "[%xx]+ in ", "")
@@ -237,13 +243,13 @@ function gdb.native:parse_stacktrace(result)
       table.insert(stack, { func or "??", args or "??", file:gsub("\\n", ""), line and tonumber(line) })
     end
   end
+  self.saved_stacktrace = stack
   return stack
 end
-function gdb.native:stacktrace() return self:parse_stacktrace(self:cmd("backtrace")) end
 
 -- these are the only two that can be called when we are not stopped
 function gdb.native:name() return "gdb" end
-function gdb.native:halt() self.parent.running_program:interrupt() end
+function gdb.native:halt() self.parent.running_program:interrupt() return self:yield_until_result() end
 function gdb.native:terminate() self.parent.running_program:terminate() end
 -- end specific scriptings
 
@@ -293,11 +299,17 @@ end
 
 function gdb:yield_until_result() 
   while true do
-    local result = (self.scripting and self.scripting:check_result())
-    if not result then result = self.native:check_result() end
+    local result, output = (self.scripting and self.scripting:check_result())
+    if not result then result, output = self.native:check_result() end
     if result ~= nil then 
       if type(result) == 'table' then
         if result.type == "gdb" and result.state == "stopped" and result.details then
+          if not self.stack_frame or result.details.reason ~= "end-stepping-range" or self.stack_frame[1] ~= result.details.frame.file or self.stack_frame[3] ~= result.details.frame.func then
+            self.native.saved_stacktrace = nil
+            self.native.saved_frame = nil 
+          elseif self.native.saved_stacktrace then
+            self.native.saved_stacktrace[1][4] = tonumber(result.details.frame.line)
+          end
           self.stack_frame = {
             result.details.frame.file,
             tonumber(result.details.frame.line),
@@ -307,7 +319,7 @@ function gdb:yield_until_result()
           self.stack_frame = { result.source, result.line }
         end
       end
-      return result 
+      return result, output
     end
     coroutine.yield(0.01)
   end

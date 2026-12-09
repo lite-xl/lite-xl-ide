@@ -268,7 +268,7 @@ static int lua_debug_command_state(lua_State* L, lua_debug_server_state state, i
   return 0;
 }
 
-static int lua_debug_server_cont(lua_State* L) { 
+static int lua_debug_server_continue(lua_State* L) { 
   lua_debug_server_info* info = lua_debug_server_toinfo(L, 1); 
   return lua_debug_command_state(L, STATE_CONTINUING, LUA_MASKCALL | LUA_MASKRET | (info->has_breakpoints ? LUA_MASKLINE : 0)); 
 }
@@ -428,7 +428,7 @@ static int lua_debug_server_traceback(lua_State* L) {
 
 static const luaL_Reg lua_debug_server_api[] = {
   { "__gc",          lua_debug_server_gc         },
-  { "cont",          lua_debug_server_cont       },
+  { "continue",      lua_debug_server_continue   },
   { "interrupt",     lua_debug_server_interrupt  },
   { "write",         lua_debug_server_write      },
   { "step_over",     lua_debug_server_step_over  },
@@ -575,7 +575,7 @@ local json = { _version = '0.1.2' }\n\
     function __debug.client:step_over() self:send('__debug:step_over()') end\n\
     function __debug.client:step_into() self:send('__debug:step_into()') end\n\
     function __debug.client:step_out() self:send('__debug:step_out()') end\n\
-    function __debug.client:cont() self:send('__debug:cont()') end\n\
+    function __debug.client:continue() self:send('__debug:continue()') end\n\
     function __debug.client:terminate() self:send('__debug:terminate()') end\n\
     function __debug.client:stacktrace() self:send('__debug:write(__debug.json.encode(__debug:traceback(1)))') return json.decode(self:recv(true)) end\n\
     function __debug.client:print(expr) self:send('local r, err = __debug:eval([[return ' .. expr .. ']]) __debug:write(__debug.json.encode({ value = r, error = err }))') return json.decode(self:recv(true)) end\n\
