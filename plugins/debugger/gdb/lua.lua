@@ -118,6 +118,7 @@ function luadebug:check_result()
     self.client = client
     if self.client then
       result = self.client:recv(true)
+      self.parent.native.saved_stacktrace = nil
       core.log_quiet("Established connection to lua debugger.")
       for path, v in pairs(self.breakpoints) do for line in pairs(v) do self.client:add_breakpoint(core.root_project():normalize_path(path), line) end end
       if self.state ~= "halting" then
