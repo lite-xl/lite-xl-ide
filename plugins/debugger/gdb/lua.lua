@@ -26,12 +26,14 @@ function luadebug:print(expr)
   if t.error then return string.format("error: %s", t.error) end
   return t.value or "nil"
 end
+local amount = 0
 function luadebug:stacktrace() 
   if not self.saved_lua_stack then
     if self.parent.native.state == "running" then -- if gdb is continuing, then lua should be running and we can engage directly
       self.saved_lua_stack = self.client:stacktrace()
     else -- if gdb is not running, i.e. we're stopped, we can call our function directly, and get a stack
       self.saved_lua_stack = json.decode(self.parent.native:extract_string(self.parent.native:print("get_lua_debug_server_traceback(L)")))
+      amount = amount + 1
     end
   end
   local t = {}
@@ -43,12 +45,19 @@ function luadebug:stacktrace()
 end
 
 function luadebug:demangle_stack(gdb_stack)
+  -- there must be a pcallk somewhere in here for us to bother trying to demangle anything
+  local has_pcallk = false
+  local has_entrypoint = false
+  for i,v in ipairs(gdb_stack) do
+    if v[2]:match("%(L=0x%x+%)") then has_entrypoint = true end
+    if v[1]:match("lua_pcallk") then has_pcallk = true end
+  end
+  if not has_pcallk then return gdb_stack end
   local lua_stack = self:stacktrace()
   local breakpointed = self.parent.native.state == "running" and "lua" or "c"
   local gdb_copy = { table.unpack(gdb_stack) }
   local lua_copy = { table.unpack(lua_stack) }
   local frame
-  -- we're breakpointed in lua
   local t = {}
   while #gdb_copy > 0 or #lua_copy > 0 do
     while breakpointed == "lua" do
@@ -63,6 +72,14 @@ function luadebug:demangle_stack(gdb_stack)
       end
     end
     while breakpointed == "c" do
+      if not has_entrypoint then
+        while #gdb_copy > 0 do
+          local frame = table.remove(gdb_copy, 1)
+          if has_entrypoint then table.insert(t, frame) end
+          if frame[1]:match("lua_p?callk?") then has_entrypoint = true end
+        end
+        return t
+      end
       local entrypoint_function = nil
       while true do
         local frame = table.remove(gdb_copy, 1)

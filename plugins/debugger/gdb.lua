@@ -151,7 +151,7 @@ function gdb.native:check_result(command)
     local stdout = self.parent.running_program:read_stdout()
     if stdout == nil then return false end
     if #stdout > 0 then
-      print("STDOUT", stdout)
+      -- print("STDOUT", stdout)
       self.stdout = self.stdout .. stdout
     end
     local s,e = self.stdout:find("\n%(gdb%)")
@@ -211,6 +211,7 @@ function gdb.native:check_result(command)
 end
 
 function gdb.native:yield_until_result(command, delay)
+  local start_time = os.time()
   while true do
     local result, output = self:check_result(command)
     if result then return result, output end
@@ -229,7 +230,6 @@ function gdb.native:check_bounds(result, output)
 end
 
 function gdb.native:cmd(command, delay)
-  print(command)
   self.parent.running_program:write(command .. "\n")
   local result, output = self:yield_until_result(command, delay) -- specifically the top level one because scripting could affect this
   return result, output
@@ -360,7 +360,6 @@ function gdb:yield_until_stopped(delay)
     end
     coroutine.yield(delay or 0)
   end
-  print("STATES", self.native.state, self.scripting.state)
   if self.native.state == "inactive" then
     if self.scripting then 
       self.scripting.state = "inactive" 

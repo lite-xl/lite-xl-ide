@@ -16,9 +16,8 @@
 typedef enum {
   STATE_STOPPED,
   STATE_LATCHED,
-  STATE_LATCH_FALLING,
   STATE_RUNNING,
-  STATE_CONTINUING,
+  STATE_TRANSITIONING,
   STATE_STEPPING,
   STATE_STEPPING_OVER,
   STATE_STEPPING_INTO,
@@ -118,23 +117,16 @@ static int recv_run_command(lua_State* L, lua_debug_server_info* info, int block
     info->state = STATE_STOPPED;
   }
   if (buffer) {
-    logger("COMMAND: %s\n", buffer);
-    if (luaL_dostring(L, buffer)) {
-      logger("ERROR\n");
+    if ((luaL_loadstring(L, buffer) || lua_pcall(L, 0, 0, 0))) {
       lua_debug_server_send(info, "{\"error\":\"%s\"}", lua_tostring(L, -1));
       lua_pop(L, 1);
     }
-    logger("WTF: %d\n", info->state);
     free(buffer);
     return 1;
   }
   return 0;
 }
 
-static void stop_execution(lua_debug_server_info* info, lua_Debug* ar) {
-  info->state = STATE_STOPPED;
-  lua_debug_server_send(info, "{\"context\":%u,\"state\":\"stopped\",\"function\":\"%s\",\"source\":\"%s\",\"line\":%d}", info->line_function_id, ar->name, &ar->source[1], ar->currentline);
-}
 
 static void transition_to_c(lua_State* L, lua_debug_server_info* info, lua_Debug* current_context, const void* function) {
   if (function) {
@@ -142,9 +134,8 @@ static void transition_to_c(lua_State* L, lua_debug_server_info* info, lua_Debug
   } else {
     lua_debug_server_send(info, "{\"context\":%u,\"state\":\"transition\",\"source\":\"%s\",\"line\":%d}", info->line_function_id, current_context->source, current_context->currentline);
   }
-  logger("TRANSITION RECV EMPTY COMMAND");
+  info->state = STATE_TRANSITIONING;
   recv_run_command(L, info, 1); // should receive an empty string to indicate the parent program is ready
-  logger("TRANSITION FINISH RECV EMPTY COMMAND");
 }
 
 static int is_c_above(lua_State* L, lua_debug_server_info* info) {
@@ -165,6 +156,11 @@ static unsigned get_function_id(lua_Debug* context) {
   hash(&function_id, context->what, strlen(context->what));
   hash(&function_id, context->namewhat, strlen(context->namewhat));
   return function_id;
+}
+
+static void stop_execution(lua_debug_server_info* info, lua_Debug* current_context) {
+  info->state = STATE_STOPPED;
+  lua_debug_server_send(info, "{\"context\":%u,\"state\":\"stopped\",\"function\":\"%s\",\"source\":\"%s\",\"line\":%d}", info->line_function_id, current_context->name, &current_context->source[1], current_context->currentline);
 }
 
 static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context) {
@@ -193,70 +189,38 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
   }
   // When we receive a return, for a function is returning TO our currently line'd function, ignore it.
   // Only process returns from a function that we are currently active in.
-  if (current_context->event == LUA_HOOKRET && parent_function_id == info->line_function_id)
+  if (current_context->event == LUA_HOOKRET && parent_function_id == info->line_function_id) {
+    lua_pop(L, 1);
     return;
-  if (current_context->event == LUA_HOOKLINE)
+  }
+  // logger("EVENT %6s [C: %u, P: %u, I: %u, L: %u] %s %d %d\n", event_name(current_context->event), current_function_id, parent_function_id, info->interacted_function_id, info->line_function_id, current_context->source, current_context->currentline, info->state);
+
+  if (!info->nodefd) { // If we are not connected, maintain pause.
+    struct sockaddr peer_addr = {0};
+    socklen_t peer_addr_len = 0;
+    info->nodefd = accept(info->serverfd, (struct sockaddr*)&peer_addr, &peer_addr_len);
+    if (info->nodefd == -1) {
+      fprintf(stderr, "unable to accept connection %s:%d: %s\n", LUADEBUG_BIND, LUADEBUG_PORT, strerror(errno));
+      info->nodefd = 0;
+      lua_pop(L, 1);
+      return;
+    }
+    info->has_breakpoints = -1; 
+    lua_sethook(L, lua_debug_server_debughook, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE, 0);
+  }
+  if (current_context->event == LUA_HOOKLINE) {
     info->line_function_id = current_function_id;
-  do {
-    logger("EVENT %6s [C: %u, P: %u, I: %u, L: %u] %s %d %d %d\n", event_name(current_context->event), current_function_id, parent_function_id, info->interacted_function_id, info->line_function_id, current_context->source, current_context->currentline, info->state, info->has_breakpoints);
-    if (info->state == STATE_LATCH_FALLING && current_context->event == LUA_HOOKLINE) 
-      stop_execution(info, current_context);
     switch (info->state) {
-      case STATE_STOPPED: {
-        if (!info->nodefd) { // If we are not connected, maintain pause.
-          struct sockaddr peer_addr = {0};
-          socklen_t peer_addr_len = 0;
-          info->nodefd = accept(info->serverfd, (struct sockaddr*)&peer_addr, &peer_addr_len);
-          if (info->nodefd == -1) {
-            fprintf(stderr, "unable to accept connection %s:%d: %s\n", LUADEBUG_BIND, LUADEBUG_PORT, strerror(errno));
-            info->nodefd = 0;
-            return;
-          }
-          info->has_breakpoints = -1; 
-          stop_execution(info, current_context);
-          lua_sethook(L, lua_debug_server_debughook, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE, 0);
-        }
-      } break;
-      case STATE_CONTINUING: break;
-      case STATE_STEPPING_OUT: {
-        if (current_function_id == info->interacted_function_id && current_context->event == LUA_HOOKRET)
-          info->state = STATE_STEPPING;
-      } break;
-      case STATE_STEPPING_INTO: {
-        if (current_context->event == LUA_HOOKCALL && parent_function_id == info->interacted_function_id) {
-          lua_getinfo(L, "fS", current_context);
-          if (strcmp(current_context->what, "C") == 0) {
-            transition_to_c(L, info, current_context, lua_topointer(L, -1));
-            info->state = STATE_CONTINUING;
-          } else {
-            info->state = STATE_STEPPING;
-          }
-          lua_pop(L, 1);
-        }
-      } break;
+      case STATE_STOPPED: stop_execution(info, current_context); break;
       case STATE_STEPPING_OVER: {
-        if (current_context->event == LUA_HOOKLINE && current_function_id == info->interacted_function_id) {
+        if (current_function_id == info->interacted_function_id)
           stop_execution(info, current_context);
-        } else if (current_context->event == LUA_HOOKRET) {
-          if (is_c_above(L, info) && current_function_id == info->interacted_function_id) {
-            transition_to_c(L, info, current_context, NULL);
-            info->state = STATE_CONTINUING;
-          } else if (current_function_id == info->interacted_function_id) {
-            info->state = STATE_STEPPING;
-          }
-        }
       } break;
-      case STATE_STEPPING: {
-        if (current_context->event == LUA_HOOKLINE) {
-          stop_execution(info, current_context);
-        }
-        else if (current_context->event == LUA_HOOKRET && is_c_above(L, info) && current_function_id == info->interacted_function_id) {
-          transition_to_c(L, info, current_context, NULL);
-          info->state = STATE_CONTINUING;
-        }
-      } break;
+      case STATE_STEPPING:
+        stop_execution(info, current_context);
+      break;
       case STATE_RUNNING: {
-        if (current_context->event == LUA_HOOKLINE && info->has_breakpoints) {
+        if (info->has_breakpoints) {
           lua_getfield(L, -1, "breakpoints");  
           lua_pushstring(L, &current_context->source[1]);
           lua_rawget(L, -2);
@@ -267,29 +231,51 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
         }
       } break;
     }
+  }
+  do {
     if (info->nodefd) {
       do {
-        logger("BEFORE RECEIVE: %d\n", info->state);
         if (recv_run_command(L, info, info->state == STATE_STOPPED && current_context->event == LUA_HOOKLINE) == 0) {
-          logger("BREAK\n");
           break;
         }
-        logger("AFTER RECEIVE: %d\n", info->state);
       } while (info->state != STATE_STOPPED);
     }
-    logger("STATE: %d %d\n", info->state, STATE_LATCHED);
-    if (info->state == STATE_LATCHED) {
-      // if we are latched, that means change to paused if we're receiving a return from C, but changed to running if we're calling from C.
-      if (current_context->event == LUA_HOOKRET) {
-        info->state = STATE_LATCH_FALLING;
-      } else {
-        lua_debug_server_send(info, "{\"state\":\"running\"}");
-        info->state = STATE_RUNNING;
-      }
+    switch (info->state) {
+      case STATE_STEPPING_OUT: {
+        if (current_function_id == info->interacted_function_id && current_context->event == LUA_HOOKRET)
+          info->state = STATE_STEPPING;
+      } break;
+      case STATE_STEPPING_INTO: {
+        if (current_context->event == LUA_HOOKCALL && parent_function_id == info->interacted_function_id) {
+          lua_getinfo(L, "fS", current_context);
+          if (strcmp(current_context->what, "C") == 0) {
+            transition_to_c(L, info, current_context, lua_topointer(L, -1));
+          } else {
+            info->state = STATE_STEPPING;
+          }
+          lua_pop(L, 1);
+        }
+      } break;
+      case STATE_STEPPING_OVER: {
+        if (current_context->event == LUA_HOOKRET) {
+          if (is_c_above(L, info) && current_function_id == info->interacted_function_id) 
+            transition_to_c(L, info, current_context, NULL);
+          else if (current_function_id == info->interacted_function_id)
+            info->state = STATE_STEPPING;
+        }
+      } break;
+      case STATE_STEPPING: {
+        if (current_context->event == LUA_HOOKRET && is_c_above(L, info) && current_function_id == info->interacted_function_id)
+          transition_to_c(L, info, current_context, NULL);
+      } break;
+      case STATE_LATCHED: {
+         if (current_context->event == LUA_HOOKRET) {
+          info->state = STATE_STOPPED;
+         }
+      } break;
     }
   } while (info->state == STATE_STOPPED && current_context->event == LUA_HOOKLINE);
-  if (info->state == STATE_CONTINUING) 
-    info->state = STATE_RUNNING;
+  lua_pop(L, 1);
 }
 
 static int lua_debug_command_state(lua_State* L, lua_debug_server_state state, int mask) {
@@ -303,21 +289,13 @@ static int lua_debug_command_state(lua_State* L, lua_debug_server_state state, i
 
 static int lua_debug_server_continue(lua_State* L) { 
   lua_debug_server_info* info = lua_debug_server_toinfo(L, 1); 
-  return lua_debug_command_state(L, STATE_CONTINUING, LUA_MASKCALL | LUA_MASKRET | (info->has_breakpoints ? LUA_MASKLINE : 0)); 
+  return lua_debug_command_state(L, STATE_RUNNING, LUA_MASKCALL | LUA_MASKRET | (info->has_breakpoints ? LUA_MASKLINE : 0)); 
 }
 static int lua_debug_server_step_over(lua_State* L) { return lua_debug_command_state(L, STATE_STEPPING_OVER, LUA_MASKLINE | LUA_MASKRET); }
 static int lua_debug_server_step_into(lua_State* L) { return lua_debug_command_state(L, STATE_STEPPING_INTO, LUA_MASKCALL | LUA_MASKLINE | LUA_MASKRET); }
 static int lua_debug_server_step_out(lua_State* L) { return lua_debug_command_state(L, STATE_STEPPING_OUT, LUA_MASKLINE | LUA_MASKRET); }
 static int lua_debug_server_latch(lua_State* L) { return lua_debug_command_state(L, STATE_LATCHED, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE); }
-static int lua_debug_server_interrupt(lua_State* L) { 
-  lua_debug_server_info* info = lua_debug_server_toinfo(L, 1);
-  lua_Debug ar;
-  lua_getstack(L, 2, &ar);
-  lua_getinfo(L, "Sln", &ar);
-  stop_execution(info, &ar);
-  lua_sethook(L, lua_debug_server_debughook, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE, 0);
-  return 0;
-}
+static int lua_debug_server_interrupt(lua_State* L) { return lua_debug_command_state(L, STATE_STOPPED, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE); }
 static int lua_debug_server_write(lua_State* L) { lua_debug_server_send(lua_debug_server_toinfo(L, 1), "%s", lua_tostring(L, 2));  return 0; }
 static int lua_debug_server_terminate(lua_State* L) { exit(0); return 0; }
 static int lua_debug_server_refresh_breakpoints(lua_State* L) { 
@@ -518,23 +496,38 @@ static int lua_debug_server_traceback(lua_State* L) {
 // Function designed to be called from inside gdb.
 static char stacktrace_buffer[8192];
 const char* get_lua_debug_server_traceback(lua_State* L) {
+  lua_Hook hook = lua_gethook(L);
+  int mask = lua_gethookmask(L);
+  lua_sethook(L, NULL, 0, 0); // remove the hook for now
   lua_getglobal(L, "__debug");
   if (!lua_isnil(L, -1)) {
     lua_getfield(L, -1, "json");
     lua_getfield(L, -1, "encode");
     lua_pushcfunction(L, lua_debug_server_traceback);
-    lua_call(L, 0, 1);
-    lua_pcall(L, 1, 1, 0);
+    if (lua_pcall(L, 0, 1, 0)) {
+      snprintf(stacktrace_buffer, sizeof(stacktrace_buffer), "{\"error\":\"unable to generate server traceback: %s\"}", lua_tostring(L, -1));
+      lua_pop(L, 4);
+      lua_sethook(L, hook, mask, 0);
+      return stacktrace_buffer;
+    }
+    if (lua_pcall(L, 1, 1, 0)) {
+      snprintf(stacktrace_buffer, sizeof(stacktrace_buffer), "{\"error\":\"unable to encode server traceback: %s\"}", lua_tostring(L, -1));
+      lua_pop(L, 3);
+      lua_sethook(L, hook, mask, 0);
+      return stacktrace_buffer;
+    }
     size_t length;
     const char* json = lua_tolstring(L, -1, &length);
     if (length > sizeof(stacktrace_buffer))
       length = sizeof(stacktrace_buffer);
     memcpy(stacktrace_buffer, json, length);
     stacktrace_buffer[length] = 0;
-    lua_pop(L, 2);
+    lua_pop(L, 3);
+    lua_sethook(L, hook, mask, 0);
     return stacktrace_buffer;
   } 
   lua_pop(L, 1);
+  lua_sethook(L, hook, mask, 0);
   return NULL;
 }
 

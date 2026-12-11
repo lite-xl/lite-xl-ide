@@ -439,7 +439,7 @@ function build.execute_command(command)
 end
 
 function build.can_run(target)
-  return target and target.run ~= false and (target.run or (target.backend.run and (not target.backend.can_run or target.backend.can_run(target))))
+  return target and target.run ~= false and (target.run or (not target.backend.can_run or target.backend.can_run(target)))
 end
 
 function build.run(arguments)
