@@ -9,12 +9,15 @@ local libluadebug = require "plugins.debugger.gdb.luadebug"
 local luadebug = {}
 luadebug.__index = luadebug
 
+function luadebug.new(parent) return setmetatable({ _client = nil, parent = parent, breakpoints = {} }, luadebug) end
+function luadebug:name() return "lua" end
 function luadebug:should_engage(path) return path and path:find("%.lua$") end
-function luadebug:step_into() self.client:step_into() return self:check_result() end
-function luadebug:step_over() self.client:step_over() return self:check_result() end
-function luadebug:step_out() self.client:step_out() return self:check_result() end
-function luadebug:continue() self.client:continue() end
-function luadebug:halt() self.client:interrupt() return self:check_result() end
+function luadebug:step_into() if self.client then self.state = "running" self.client:step_into() return self:check_result() end end
+function luadebug:step_over() if self.client then self.state = "running" self.client:step_over() return self:check_result() end end
+function luadebug:step_out() if self.client then self.state = "running" self.client:step_out() return self:check_result() end end
+function luadebug:latch()  if self.client then if self.state ~= "latched" then self.state = "latched"  self.client:latch() end end end
+function luadebug:continue() if self.client then if self.state ~= "running" then self.state = "running" self.client:continue() end end end
+function luadebug:halt()  if self.client then if self.state ~= "stopped" then self.client:interrupt() return self:check_result() end end end
 function luadebug:terminate() self.client:terminate() end
 function luadebug:frame(idx) self.frame_index = idx end
 function luadebug:skip_file(file)  end
@@ -25,24 +28,55 @@ function luadebug:print(expr)
 end
 function luadebug:stacktrace() 
   if not self.saved_lua_stack then
-    self.saved_lua_stack = self.client:stacktrace()
-  end
-  if not self.saved_gdb_stacktrace then
-    self.parent.native:halt()
-    self.saved_gdb_stacktrace = self.parent.native:stacktrace()
-    self.parent.native:continue()
+    if self.parent.native.state == "running" then -- if gdb is continuing, then lua should be running and we can engage directly
+      self.saved_lua_stack = self.client:stacktrace()
+    else -- if gdb is not running, i.e. we're stopped, we can call our function directly, and get a stack
+      self.saved_lua_stack = json.decode(self.parent.native:extract_string(self.parent.native:print("get_lua_debug_server_traceback(L)")))
+    end
   end
   local t = {}
   for i,v in ipairs(self.saved_lua_stack) do 
     v[3] = core.root_project():absolute_path(v[3])
     table.insert(t,v) 
   end
-  -- excise everything before luadebug.h, and then everything up until lua_p?callk?
-  local latch = false
-  for i = 1, #self.saved_gdb_stacktrace do
-    if latch == 2 then table.insert(t, self.saved_gdb_stacktrace[i]) end
-    if latch == 1 and self.saved_gdb_stacktrace[i][1]:find("lua_p?callk?") then latch = 2 end
-    if self.saved_gdb_stacktrace[i][3]:find("luadebug.h") then latch = 1 end
+  return t
+end
+
+function luadebug:demangle_stack(gdb_stack)
+  local lua_stack = self:stacktrace()
+  local breakpointed = self.parent.native.state == "running" and "lua" or "c"
+  local gdb_copy = { table.unpack(gdb_stack) }
+  local lua_copy = { table.unpack(lua_stack) }
+  local frame
+  -- we're breakpointed in lua
+  local t = {}
+  while #gdb_copy > 0 or #lua_copy > 0 do
+    while breakpointed == "lua" do
+      frame = table.remove(lua_copy, 1)
+      if not frame or frame[5] == "C" then
+        while frame and not frame[1]:match("lua_p?callk?") do
+          frame = table.remove(gdb_copy, 1)
+        end
+        breakpointed = "c"
+      else
+        table.insert(t, frame)
+      end
+    end
+    while breakpointed == "c" do
+      local entrypoint_function = nil
+      while true do
+        local frame = table.remove(gdb_copy, 1)
+        if not entrypoint_function then
+          table.insert(t, frame)
+        end
+        if frame and frame[2]:match("%(L=0x%x+%)") then
+          entrypoint_function = frame
+        elseif not frame or (entrypoint_function and frame[1]:match("lua_p?callk?")) then
+          break
+        end
+      end
+      breakpointed = "lua"
+    end
   end
   return t
 end
@@ -50,11 +84,11 @@ function luadebug:instruction() return self.client:stacktrace() end
 function luadebug:add_breakpoint(path, line) 
   if not self.breakpoints[path] then self.breakpoints[path] = {} end
   self.breakpoints[path][line] = true
-  if self._client then self.client:add_breakpoint(path, line) end
+  if self.client then self.client:add_breakpoint(path, line) end
 end
 function luadebug:remove_breakpoint(path, line)
   if self.breakpoints[path] and self.breakpoints[path][line] then
-    if self._client then self.client:remove_breakpoint(path, line) end
+    if self.client then self.client:remove_breakpoint(path, line) end
     self.breakpoints[path][line] = nil
   end
 end
@@ -74,18 +108,19 @@ function luadebug:check_result()
   end
   local result = self.client and self.client:recv() or nil
   if result then
-    if type(result) == 'string' then result = json.decode(result) result.type = "lua" end
-    if result.state == "paused" then
+    if type(result) == 'string' then result = json.decode(result) result.type = "scripting" end
+    if result.state then self.state = result.state end
+    if result.state == "stopped" then
       if result.context ~= self.saved_context then
         self.saved_lua_stack = nil
         self.saved_context = result.context
       elseif self.saved_lua_stack and result.source then
         self.saved_lua_stack[1] = { self.saved_lua_stack[1][1], self.saved_lua_stack[1][2], result.source, result.line }
       end
+      self.stack_frame = { result.source, result.line, result['function'] }
     elseif result.state == "transition" then -- returning control to gdb
       self.saved_lua_stack = nil
       self.saved_context = nil
-      self.saved_gdb_stacktrace = nil
       self.parent.native:halt()
       if not result['function'] then -- returning from; stepping out up to the most recent lua_p?callk?
         local most_recent_pcallk = 1
@@ -112,7 +147,6 @@ function luadebug:check_result()
   end
   return result
 end
-function luadebug:name() return "lua" end
 
 function luadebug:modify_start_arguments(args, options)
   if not options.env then options.env = {} end
@@ -120,6 +154,5 @@ function luadebug:modify_start_arguments(args, options)
   return args, options
 end
 
-function luadebug.new(parent) return setmetatable({ _client = nil, parent = parent, breakpoints = {} }, luadebug) end
 
 return luadebug

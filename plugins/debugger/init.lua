@@ -550,6 +550,10 @@ function DebuggerStackView:on_mouse_moved(px, py, ...)
   end
 end
 
+function DebuggerStackView:get_color(path)
+  if model:get_type(path) == "scripting" then return style.caret end
+  return style.accent
+end
 
 function DebuggerStackView:draw()
   self:draw_background(((self.refreshing and (#self.stack == 0 or system.get_time() - self.refreshing > config.plugins.debugger.time_to_trigger_uninteractable_background)) or debugger:should_look_uninteractable()) and style.dim or style.background3)
@@ -576,7 +580,11 @@ function DebuggerStackView:draw()
         end
       end
       if tx < self.position.x + self.size.x then
-        tx = common.draw_text(style.debugger.font, style.text, " " .. core.root_project():normalize_path(v[3]) .. (v[4] and (" line " .. v[4]) or ""), "left", tx, oy + yoffset, 0, item_height)
+        local path = core.root_project():normalize_path(v[3])
+        tx = common.draw_text(style.debugger.font, self:get_color(path), " " .. path, "left", tx, oy + yoffset, 0, item_height)
+        if v[4] then
+          tx = common.draw_text(style.debugger.font, style.text, " line " .. v[4], "left", tx, oy + yoffset, 0, item_height)
+        end
       end
     end
   end

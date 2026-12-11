@@ -21,6 +21,18 @@ local model = {
   active = nil
 }
 
+function model:get_backend(path)
+  for k,v in pairs(self.backends) do 
+    if v.should_engage(path) then 
+      return v
+    end 
+  end
+  return nil
+end
+
+function model:get_type(path)
+  return self:get_backend(path):get_type(path)
+end
 
 function model:has_breakpoint(path, line)
   return self.breakpoints[path] and self.breakpoints[path][line] ~= nil
@@ -51,14 +63,7 @@ end
 function model:start(path, arguments, paused, exited, out, backend)
   assert(path, "requires a path")
   if self.state ~= "inactive" then error("can only start from inactive state") end
-  if not backend then
-    for k,v in pairs(self.backends) do 
-      if v.should_engage(path) then 
-        backend = v 
-        break 
-      end 
-    end
-  end
+  backend = self:get_backend(path)
   if not backend then error("can't find appropriate backend for " .. path) end
   self.state = "starting"
   self.view_paused = paused
@@ -138,26 +143,16 @@ end
 function model:running()
   self.saved_stacktrace = nil
   self.state = "running"
-  if self.active and self.active:yield_until_result() then
-    self:stopped()
-  else
-    self:completed()
-  end
-end
-
-function model:stopped()
-  if self.state ~= "stopped" then
+  if self.active and self.active:yield_until_stopped(0.01) then
     assert(self.state == "running" or self.state == "starting", "can only be stopped from running or starting state, not while " .. self.state)
     self.state = "stopped"
     self.view_paused()
+  else
+    assert(self.state == "running" or self.state == "starting", "can only be completed from running state or starting state, not while " .. self.state)
+    self.state = "inactive"
+    self.view_exited()
+    self.active = nil
   end
-end
-
-function model:completed()
-  assert(self.state == "running" or self.state == "starting", "can only be completed from running state or starting state, not while " .. self.state)
-  self.state = "inactive"
-  self.view_exited()
-  self.active = nil
 end
 
 function model:out(line, source)
@@ -187,9 +182,7 @@ end
 
 function model:print(name, callback)
   assert(self.state == "stopped", "can only be completed from stopped state, not while " .. self.state)
-  core.add_thread(function()
-    callback(self.active:print(name))
-  end)
+  core.add_thread(function() callback(self.active:print(name)) end)
 end
 
 function model:instruction(callback)

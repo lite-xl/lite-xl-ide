@@ -14,7 +14,9 @@
 
 
 typedef enum {
-  STATE_PAUSED,
+  STATE_STOPPED,
+  STATE_LATCHED,
+  STATE_LATCH_FALLING,
   STATE_RUNNING,
   STATE_CONTINUING,
   STATE_STEPPING,
@@ -52,6 +54,16 @@ static void hash(unsigned *h, const void *data, int size) {
 #define LUADEBUG_BIND "127.0.0.1"
 #define LUADEBUG_PORT 48656
 
+
+static void logger(const char* format, ...) {
+  FILE* file = fopen("/tmp/test", "ab");
+  va_list args;
+  va_start(args, format);
+  vfprintf(file, format, args);
+  va_end(args);
+  fclose(file);
+}
+
 static lua_debug_server_info* lua_debug_server_toinfo(lua_State* L, int index) {
   lua_rawgeti(L, index, LUADEBUGSERVER_INFOSTRUCT);
   lua_debug_server_info* info = lua_touserdata(L, -1);
@@ -84,16 +96,7 @@ const char* event_name(int event) {
   return NULL;
 }
 
-static void logger(const char* format, ...) {
-  FILE* file = fopen("/tmp/test", "ab");
-  va_list args;
-  va_start(args, format);
-  vfprintf(file, format, args);
-  va_end(args);
-  fclose(file);
-}
-
-static void recv_run_command(lua_State* L, lua_debug_server_info* info, int block) {
+static int recv_run_command(lua_State* L, lua_debug_server_info* info, int block) {
   int length;
   lua_debug_setblock(info->nodefd, block);
   int result = recv(info->nodefd, &length, sizeof(length), 0);
@@ -112,21 +115,23 @@ static void recv_run_command(lua_State* L, lua_debug_server_info* info, int bloc
     fprintf(stderr, "lua debug pipe closed, pausing and waiting for new connection %s:%d\n", LUADEBUG_BIND, LUADEBUG_PORT);
     close(info->nodefd);
     info->nodefd = 0;
-    info->state = STATE_PAUSED;
+    info->state = STATE_STOPPED;
   }
   if (buffer) {
-    logger("COMMAND: %s\n", buffer);
+    // logger("COMMAND: %s\n", buffer);
     if (luaL_dostring(L, buffer)) {
       lua_debug_server_send(info, "{\"error\":\"%s\"}", lua_tostring(L, -1));
       lua_pop(L, 1);
     }
     free(buffer);
+    return 1;
   }
+  return 0;
 }
 
-static void pause_execution(lua_debug_server_info* info, lua_Debug* ar) {
-  info->state = STATE_PAUSED;
-  lua_debug_server_send(info, "{\"context\":%u,\"state\":\"paused\",\"function\":\"%s\",\"source\":\"%s\",\"line\":%d}", info->line_function_id, ar->name, &ar->source[1], ar->currentline);
+static void stop_execution(lua_debug_server_info* info, lua_Debug* ar) {
+  info->state = STATE_STOPPED;
+  lua_debug_server_send(info, "{\"context\":%u,\"state\":\"stopped\",\"function\":\"%s\",\"source\":\"%s\",\"line\":%d}", info->line_function_id, ar->name, &ar->source[1], ar->currentline);
 }
 
 static void transition_to_c(lua_State* L, lua_debug_server_info* info, lua_Debug* current_context, const void* function) {
@@ -152,7 +157,8 @@ static unsigned get_function_id(lua_Debug* context) {
   unsigned function_id = HASH_INITIAL;
   hash(&function_id, context->source, strlen(context->source));
   if (context->name)
-    hash(&function_id, context->name, sizeof(context->name));
+    hash(&function_id, context->name, strlen(context->name));
+  hash(&function_id, context->what, strlen(context->what));
   hash(&function_id, context->namewhat, strlen(context->namewhat));
   return function_id;
 }
@@ -170,8 +176,9 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
   }
   if ((current_context->event == LUA_HOOKLINE && current_function_id != info->line_function_id) || info->has_breakpoints == -1) {
     lua_getfield(L, -1, "breakpoints");  
-    if (current_context->source[0] == '@') {
-      lua_pushstring(L, &current_context->source[1]);
+    const char* source = current_context->event == LUA_HOOKLINE ? current_context->source : parent_context.source;
+    if (source[0] == '@') {
+      lua_pushstring(L, &source[1]);
       lua_rawget(L, -2);
     } else {
       lua_pushnil(L);
@@ -187,9 +194,11 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
   if (current_context->event == LUA_HOOKLINE)
     info->line_function_id = current_function_id;
   do {
-    // logger("EVENT %6s [C: %u, P: %u, I: %u, L: %u] %s %d %d\n", event_name(current_context->event), current_function_id, parent_function_id, info->interacted_function_id, info->line_function_id, current_context->source, current_context->currentline, info->state);
+    // logger("EVENT %6s [C: %u, P: %u, I: %u, L: %u] %s %d %d %d\n", event_name(current_context->event), current_function_id, parent_function_id, info->interacted_function_id, info->line_function_id, current_context->source, current_context->currentline, info->state, info->has_breakpoints);
+    if (info->state == STATE_LATCH_FALLING && current_context->event == LUA_HOOKLINE) 
+      stop_execution(info, current_context);
     switch (info->state) {
-      case STATE_PAUSED: {
+      case STATE_STOPPED: {
         if (!info->nodefd) { // If we are not connected, maintain pause.
           struct sockaddr peer_addr = {0};
           socklen_t peer_addr_len = 0;
@@ -199,8 +208,7 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
             info->nodefd = 0;
             return;
           }
-          info->has_breakpoints = -1;
-          pause_execution(info, current_context);
+          info->has_breakpoints = -1; 
         }
       } break;
       case STATE_CONTINUING: break;
@@ -222,19 +230,20 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
       } break;
       case STATE_STEPPING_OVER: {
         if (current_context->event == LUA_HOOKLINE && current_function_id == info->interacted_function_id) {
-          pause_execution(info, current_context);
+          stop_execution(info, current_context);
         } else if (current_context->event == LUA_HOOKRET) {
           if (is_c_above(L, info) && current_function_id == info->interacted_function_id) {
             transition_to_c(L, info, current_context, NULL);
             info->state = STATE_CONTINUING;
-          } else {
+          } else if (current_function_id == info->interacted_function_id) {
             info->state = STATE_STEPPING;
           }
         }
       } break;
       case STATE_STEPPING: {
-        if (current_context->event == LUA_HOOKLINE)
-          pause_execution(info, current_context);
+        if (current_context->event == LUA_HOOKLINE) {
+          stop_execution(info, current_context);
+        }
         else if (current_context->event == LUA_HOOKRET && is_c_above(L, info) && current_function_id == info->interacted_function_id) {
           transition_to_c(L, info, current_context, NULL);
           info->state = STATE_CONTINUING;
@@ -247,14 +256,27 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
           lua_rawget(L, -2);
           lua_rawgeti(L, -1, current_context->currentline);
           if (lua_toboolean(L, -1))
-            pause_execution(info, current_context);
+            stop_execution(info, current_context);
           lua_pop(L, 3);
         }
       } break;
     }
-    if (info->nodefd)
-      recv_run_command(L, info, info->state == STATE_PAUSED);
-  } while (info->state == STATE_PAUSED);
+    if (info->nodefd) {
+      do {
+        if (!recv_run_command(L, info, info->state == STATE_STOPPED))
+          break;
+      } while (info->state != STATE_STOPPED);
+    }
+    if (info->state == STATE_LATCHED) {
+      // if we are latched, that means change to paused if we're receiving a return from C, but changed to running if we're calling from C.
+      if (current_context->event == LUA_HOOKRET) {
+        info->state = STATE_LATCH_FALLING;
+      } else {
+        lua_debug_server_send(info, "{\"state\":\"running\"}");
+        info->state = STATE_RUNNING;
+      }
+    }
+  } while (info->state == STATE_STOPPED);
   if (info->state == STATE_CONTINUING) 
     info->state = STATE_RUNNING;
 }
@@ -275,9 +297,20 @@ static int lua_debug_server_continue(lua_State* L) {
 static int lua_debug_server_step_over(lua_State* L) { return lua_debug_command_state(L, STATE_STEPPING_OVER, LUA_MASKLINE | LUA_MASKRET); }
 static int lua_debug_server_step_into(lua_State* L) { return lua_debug_command_state(L, STATE_STEPPING_INTO, LUA_MASKCALL | LUA_MASKLINE | LUA_MASKRET); }
 static int lua_debug_server_step_out(lua_State* L) { return lua_debug_command_state(L, STATE_STEPPING_OUT, LUA_MASKLINE | LUA_MASKRET); }
-static int lua_debug_server_interrupt(lua_State* L) { return lua_debug_command_state(L, STATE_PAUSED, 0); }
+static int lua_debug_server_latch(lua_State* L) { return lua_debug_command_state(L, STATE_LATCHED, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE); }
+static int lua_debug_server_interrupt(lua_State* L) { 
+  lua_debug_server_info* info = lua_debug_server_toinfo(L, 1);
+  lua_Debug ar;
+  lua_getstack(L, 2, &ar);
+  lua_getinfo(L, "Sln", &ar);
+  stop_execution(info, &ar);
+}
 static int lua_debug_server_write(lua_State* L) { lua_debug_server_send(lua_debug_server_toinfo(L, 1), "%s", lua_tostring(L, 2));  return 0; }
 static int lua_debug_server_terminate(lua_State* L) { exit(0); return 0; }
+static int lua_debug_server_refresh_breakpoints(lua_State* L) { 
+  lua_debug_server_info* info = lua_debug_server_toinfo(L, 1); 
+  info->has_breakpoints = -1;
+}
 
 
 static int lua_debug_server_disengage(lua_State* L) {
@@ -338,7 +371,7 @@ static int lua_debug_server_hook(lua_State* L) {
   }
   lua_newtable(L);
   lua_setfield(L, -2, "breakpoints");
-  info->state = STATE_PAUSED;
+  info->state = STATE_STOPPED;
   lua_sethook(L, lua_debug_server_debughook, LUA_MASKCALL | LUA_MASKRET, 0);
   return 0;
 }
@@ -359,7 +392,7 @@ static int luaX_debug(lua_State* L) {
 }
 
 static int lua_debug_server_variable_index(lua_State* L) {
-  int frame = luaL_optinteger(L, 3, 2);
+  int frame = luaL_optinteger(L, 3, 4);
   const char* variable = luaL_checkstring(L, 2);
   lua_Debug ar;
   if (lua_getstack(L, frame, &ar)) {
@@ -410,14 +443,57 @@ static int lua_debug_server_eval(lua_State* L) {
   return 1;
 }
 
+static int convert_and_trim_top_value(lua_State* L) {
+  size_t length;
+  const char* str = lua_tolstring(L, -1, &length);
+  if (length > 30) {
+    char buffer[30];
+    memcpy(buffer, str, sizeof(buffer));
+    buffer[sizeof(buffer) - 3] = '.';
+    buffer[sizeof(buffer) - 2] = '.';
+    buffer[sizeof(buffer) - 1] = '.';
+    lua_pop(L, 1);
+    lua_pushlstring(L, buffer, sizeof(buffer));
+  }
+}
+
 static int lua_debug_server_traceback(lua_State* L) {
   lua_Debug debug;
   lua_newtable(L);
   for (int i = luaL_optinteger(L, 2, 1) + 1; lua_getstack(L, i, &debug); i++) {
-    lua_getinfo(L, "Sln", &debug);
+    lua_getinfo(L, "Slnur", &debug);
     lua_newtable(L);
-    lua_pushstring(L, debug.name ? debug.name : debug.what), lua_rawseti(L, -2, 1);
-    lua_pushstring(L, "??"), lua_rawseti(L, -2, 2);
+    if (strcmp(debug.what, "main") == 0) {
+      lua_pushstring(L, debug.name ? debug.name : debug.what), lua_rawseti(L, -2, 1);
+    } else {
+      lua_pushstring(L, debug.name ? debug.name : "??"), lua_rawseti(L, -2, 1);
+    }
+    int top = lua_gettop(L);
+    lua_pushliteral(L, "("); 
+    for (int i = 1; i <= debug.nparams; i++) {
+      if (i > 1)
+        lua_pushliteral(L, ", ");
+      const char* name = lua_getlocal(L, &debug, i);
+      lua_pushstring(L, name);
+      lua_pushliteral(L, "=");
+      lua_rotate(L, -3, -1);
+      convert_and_trim_top_value(L);
+    }
+    if (debug.isvararg) {
+      if (debug.nparams > 0)
+        lua_pushliteral(L, ", ");
+      lua_pushliteral(L, "...");
+      for (int i = -1; lua_getlocal(L, &debug, i); i--) {
+        convert_and_trim_top_value(L);
+        if (i < -1) {
+          lua_pushliteral(L, ", ");
+          lua_rotate(L, -2, 1);
+        }
+      }
+    }
+    lua_pushliteral(L, ")");
+    lua_concat(L, lua_gettop(L) - top);
+    lua_rawseti(L, -2, 2);
     lua_pushstring(L, debug.source ? &debug.source[1] : ""), lua_rawseti(L, -2, 3);
     lua_pushinteger(L, debug.currentline), lua_rawseti(L, -2, 4);
     lua_pushstring(L, debug.what ? debug.what : ""), lua_rawseti(L, -2, 5);
@@ -426,21 +502,46 @@ static int lua_debug_server_traceback(lua_State* L) {
   return 1;
 }
 
+// Function designed to be called from inside gdb.
+static char stacktrace_buffer[8192];
+const char* get_lua_debug_server_traceback(lua_State* L) {
+  lua_getglobal(L, "__debug");
+  if (!lua_isnil(L, -1)) {
+    lua_getfield(L, -1, "json");
+    lua_getfield(L, -1, "encode");
+    lua_pushcfunction(L, lua_debug_server_traceback);
+    lua_call(L, 0, 1);
+    lua_pcall(L, 1, 1, 0);
+    size_t length;
+    const char* json = lua_tolstring(L, -1, &length);
+    if (length > sizeof(stacktrace_buffer))
+      length = sizeof(stacktrace_buffer);
+    memcpy(stacktrace_buffer, json, length);
+    stacktrace_buffer[length] = 0;
+    lua_pop(L, 2);
+    return stacktrace_buffer;
+  } 
+  lua_pop(L, 1);
+  return NULL;
+}
+
 static const luaL_Reg lua_debug_server_api[] = {
-  { "__gc",          lua_debug_server_gc         },
-  { "continue",      lua_debug_server_continue   },
-  { "interrupt",     lua_debug_server_interrupt  },
-  { "write",         lua_debug_server_write      },
-  { "step_over",     lua_debug_server_step_over  },
-  { "step_into",     lua_debug_server_step_into  },
-  { "step_out",      lua_debug_server_step_out   },
-  { "terminate",     lua_debug_server_terminate  },
-  { "disengage",     lua_debug_server_disengage  },
-  { "traceback",     lua_debug_server_traceback  },
-  { "eval",          lua_debug_server_eval       },
-  { "hook",          lua_debug_server_hook       },
-  { "new",           lua_debug_server_new        },
-  { NULL,            NULL                      }
+  { "__gc",          lua_debug_server_gc                         },
+  { "continue",      lua_debug_server_continue                   },
+  { "interrupt",     lua_debug_server_interrupt                  },
+  { "write",         lua_debug_server_write                      },
+  { "step_over",     lua_debug_server_step_over                  },
+  { "step_into",     lua_debug_server_step_into                  },
+  { "step_out",      lua_debug_server_step_out                   },
+  { "latch",         lua_debug_server_latch                      },
+  { "terminate",     lua_debug_server_terminate                  },
+  { "disengage",     lua_debug_server_disengage                  },
+  { "traceback",     lua_debug_server_traceback                  },
+  { "refresh_breakpoints", lua_debug_server_refresh_breakpoints  },
+  { "eval",          lua_debug_server_eval                       },
+  { "hook",          lua_debug_server_hook                       },
+  { "new",           lua_debug_server_new                        },
+  { NULL,            NULL                                        }
 };
 
 static int lua_debug_client_sendk(lua_State* L, int status, lua_KContext context) {
@@ -477,8 +578,9 @@ static int lua_debug_client_recvk(lua_State* L, int status, lua_KContext context
         return 0;
       lua_pushnumber(L, 0.1);
       return lua_yieldk(L, 1, 0, lua_debug_client_recvk);
-    } else if (result == 0)
+    } else if (result == 0)  {
       return 0;
+    }
     lua_pushstring(L, "");
   } else {
     length = context;
@@ -502,9 +604,11 @@ static int lua_debug_client_recvk(lua_State* L, int status, lua_KContext context
 }
 static int lua_debug_client_recv(lua_State* L) { return lua_debug_client_recvk(L, 0, 0); }
 
+static int lua_debug_server_traceback(lua_State* L);
 static int lua_debug_client_gc(lua_State* L) {
   lua_rawgeti(L, 1, 1);
   if (!lua_isnil(L, -1)) {
+    lua_pop(L, 1);
     close(lua_tointeger(L, -1));
     lua_pushnil(L);
     lua_rawseti(L, 1, 1);
@@ -527,6 +631,9 @@ static int lua_debug_client_newk(lua_State* L, int status, lua_KContext context)
     } else {
       lua_pushnil(L);
       lua_pushfstring(L, "can't connect: %s", strerror(errno));
+      close(fd);
+      lua_pushnil(L);
+      lua_rawseti(L, -4, 1);
       return 2;
     }
   }
@@ -575,16 +682,17 @@ local json = { _version = '0.1.2' }\n\
     function __debug.client:step_over() self:send('__debug:step_over()') end\n\
     function __debug.client:step_into() self:send('__debug:step_into()') end\n\
     function __debug.client:step_out() self:send('__debug:step_out()') end\n\
+    function __debug.client:latch() self:send('__debug:latch()') end\n\
     function __debug.client:continue() self:send('__debug:continue()') end\n\
     function __debug.client:terminate() self:send('__debug:terminate()') end\n\
-    function __debug.client:stacktrace() self:send('__debug:write(__debug.json.encode(__debug:traceback(1)))') return json.decode(self:recv(true)) end\n\
+    function __debug.client:stacktrace() self:send('__debug:write(__debug.json.encode(__debug:traceback(1)))') return json.decode(assert(self:recv(true))) end\n\
     function __debug.client:print(expr) self:send('local r, err = __debug:eval([[return ' .. expr .. ']]) __debug:write(__debug.json.encode({ value = r, error = err }))') return json.decode(self:recv(true)) end\n\
     function __debug.client:variable(variable) self:send('__debug:write(__debug:variable([[' .. variable .. ']]))') return self:recv(true) end\n\
-    function __debug.client:interrupt() self:send('__debug:interrupt()') return self:recv() end\n\
+    function __debug.client:interrupt(nonblock) self:send('__debug:interrupt()') if not nonblock then return self:recv() end end\n\
     function __debug.client:has_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' return __debug.breakpoints[f] and __debug.breakpoints[f][l]') end\n\
-    function __debug.client:add_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' __debug.breakpoints[f] = __debug.breakpoints[f] or {} __debug.breakpoints[f][l] = __debug.breakpoints[f][l] or {} __debug.breakpoints[f][l] = true') end\n\
-    function __debug.client:remove_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' if __debug.breakpoints[f] and __debug.breakpoints[f][l] then __debug.breakpoints[f][l] = nil end') end\n\
-    function __debug.client:toggle_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' if __debug.breakpoints[f] and __debug.breakpoints[f][l] then __debug.breakpoints[f][l] = nil else __debug.breakpoints[f] = __debug.breakpoints[f] or {} __debug.breakpoints[f][l] = __debug.breakpoints[f][l] or {} __debug.breakpoints[f][l] = true end') end\n\
+    function __debug.client:add_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' __debug.breakpoints[f] = __debug.breakpoints[f] or {} __debug.breakpoints[f][l] = __debug.breakpoints[f][l] or {} __debug.breakpoints[f][l] = true __debug:refresh_breakpoints()') end\n\
+    function __debug.client:remove_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' if __debug.breakpoints[f] and __debug.breakpoints[f][l] then __debug.breakpoints[f][l] = nil __debug:refresh_breakpoints() end') end\n\
+    function __debug.client:toggle_breakpoint(file, line) self:send('local f = [[' .. file .. ']] local l = ' .. line .. ' if __debug.breakpoints[f] and __debug.breakpoints[f][l] then __debug.breakpoints[f][l] = nil else __debug.breakpoints[f] = __debug.breakpoints[f] or {} __debug.breakpoints[f][l] = __debug.breakpoints[f][l] or {} __debug.breakpoints[f][l] = true end') __debug:refresh_breakpoints() end\n\
     function __debug.client:join() self:send('__debug:disengage()') while true do local result = self:recv(true) if not result then break end end end\n\
 local encode\n\
 \n\
