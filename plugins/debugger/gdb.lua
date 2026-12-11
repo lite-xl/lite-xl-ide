@@ -283,7 +283,8 @@ function gdb.native:print(expr)
   if not result or #result.info == 0 then return nil end
   local equals = result.info[1] and result.info[1]:find("=")
   if equals then
-    return (result.info[1]:sub(equals+1))
+    result = (result.info[1]:sub(equals+2)):gsub("\n$", "")
+    return result
   else
     return (result.info[1])
   end
