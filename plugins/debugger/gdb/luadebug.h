@@ -370,16 +370,23 @@ static int lua_debug_server_hook(lua_State* L) {
 
 // Specifically designed for use by C APIs to hook the lua state.
 static int lua_debug_open(lua_State* L);
-static int luaX_debug(lua_State* L) {
-  if (!getenv("LUA_DEBUG") || strlen(getenv("LUA_DEBUG")) == 0 || getuid() != geteuid()) 
-    return 0;
+int luaX_debug_inject(lua_State* L) {
   if (lua_debug_open(L) == 2)
     return -1;
   lua_getfield(L, -1, "server");
   lua_debug_server_new(L);
   lua_pushvalue(L, -1);
   lua_setglobal(L, "__debug");
-  return lua_debug_server_hook(L) == 0 ? 0 : -1;
+  int ret = lua_debug_server_hook(L);
+  if (ret != 0)
+    return ret;
+  lua_pop(L, 3);
+  return 0;
+}
+int luaX_debug(lua_State* L) {
+  if (!getenv("LUA_DEBUG") || strlen(getenv("LUA_DEBUG")) == 0 || getuid() != geteuid()) 
+    return 0;
+  return luaX_debug_inject(L);
 }
 
 static int lua_debug_server_variable_index(lua_State* L) {

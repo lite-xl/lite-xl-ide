@@ -123,7 +123,7 @@ function gdb:step_out()  return self:relevant():step_out() end
 function gdb:continue()  return self:relevant():continue() end
 function gdb:frame(idx) return self:relevant():frame(idx) end
 function gdb:skip_file(file) return self:relevant():skip_file(file) end
-function gdb:add_breakpoint(path, line) return self:relevant(path):add_breakpoint(path, line) end
+function gdb:add_breakpoint(path, line, func) return self:relevant(path):add_breakpoint(path, line, func) end
 function gdb:remove_breakpoint(path, line) return self:relevant(path):remove_breakpoint(path, line) end
 function gdb:print(expr) return self:relevant():print(expr) end
 function gdb:stacktrace() 
@@ -203,6 +203,12 @@ function gdb.native:check_result(command)
           tonumber(result.details.frame.line),
           result.details.frame.func
         }
+        if result.details.reason == "breakpoint-hit" and self.breakpoints and result.details.bkptno then
+          local number = tonumber(result.details.bkptno) 
+          if self.breakpoints[number] and self.breakpoints[number].func then
+            self.breakpoints[number].func(self.breakpoints[number])
+          end
+        end
       end
       if not command or result.command == command then return result, output end
     end
@@ -241,18 +247,35 @@ function gdb.native:step_out() if self.parent.scripting then self.parent.scripti
 function gdb.native:continue() if self.parent.scripting then self.parent.scripting:continue() end self.saved_stacktrace = nil self.saved_frame = nil return self:cmd("cont") end
 function gdb.native:frame(idx) if idx ~= self.saved_frame then self.saved_frame = idx  return self:cmd("f " .. idx) end end
 function gdb.native:skip_file(file) return self:cmd("skip -gfi " .. file) end
-function gdb.native:add_breakpoint(path, line)
+function gdb.native:add_breakpoint(path, line, func)
   local result = self:cmd("b " .. path .. ":" .. line)
   if result.details and result.details.bkpt then
     if not self.breakpoints[path] then self.breakpoints[path] = {} end
-    self.breakpoints[path][line] = tonumber(result.details["bkpt"]["number"])
+    local number = tonumber(result.details["bkpt"]["number"])
+    self.breakpoints[path][line] = { func = func, number = number, path = path, line = line }
+    self.breakpoints[number] = self.breakpoints[path][line]
+  end
+end
+function gdb.native:add_functional_breakpoint(function_name, func)
+  local result = self:cmd("b *" .. function_name)
+  if result.details and result.details.bkpt then
+    local number = tonumber(result.details.bkpt.number)
+    self.breakpoints[number] = { func = func, number = number, function_name = function_name }
   end
 end
 function gdb.native:remove_breakpoint(path, line)
-  local bp = self.breakpoints[path] and self.breakpoints[path][line]
+  local bp = nil
+  if type(path) == 'table' then
+    bp = path
+  else 
+    bp = self.breakpoints[path] and self.breakpoints[path][line]
+  end
   if bp then
-    self.breakpoints[path][line] = nil
-    return self:cmd("d " .. bp)
+    self.breakpoints[bp.number] = nil
+    if bp.path then
+      self.breakpoints[bp.path][bp.line] = nil
+    end
+    return self:cmd("d " .. bp.number)
   end
 end
 function gdb.native:print(expr)
@@ -269,6 +292,11 @@ function gdb.native:extract_string(printed)
   local s, e = printed:find('"')
   if not s then return printed end
   return printed:sub(s + 1):gsub("\"%s*$", ""):gsub("\\\"", "\"")
+end
+function gdb.native:function_address(func)
+  local result = self:print(func)
+  if result:lower():find("no symbol") then return nil end
+  return result
 end
 
 function gdb.native:stacktrace() 
@@ -302,7 +330,7 @@ end
 
 -- these are the only two that can be called when we are not stopped
 function gdb.native:name() return "gdb" end
-function gdb.native:halt() self.parent.running_program:interrupt() return self:yield_until_result() end
+function gdb.native:halt() if self.state ~= "stopped" then self.parent.running_program:interrupt() return self:yield_until_result() end end
 function gdb.native:terminate() self.parent.running_program:terminate() end
 -- end specific scriptings
 
@@ -320,7 +348,7 @@ end
 function gdb:prestart_commands()
   self.native:cmd("set filename-display absolute")
   self.native:cmd("set breakpoint pending on")
-  if self.internal and self.internal.prestart_commands then self.internal:prestart_commands() end
+  if self.scripting and self.scripting.prestart_commands then self.scripting:prestart_commands() end
 end
 
 function gdb.new(program_or_terminal, arguments, out)

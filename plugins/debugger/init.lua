@@ -108,6 +108,8 @@ local syntax = require "core.syntax"
 local View = require "core.view"
 local RootView = require "core.rootview"
 local StatusView = require "core.statusview"
+local ContextMenu = require "core.contextmenu"
+local TreeView = config.plugins.treeview ~= false and require "plugins.treeview"
 
 local model = require "plugins.debugger.model"
 
@@ -118,6 +120,14 @@ local draw_line_text = DocView.draw_line_text
 local docview_draw = DocView.draw
 local docview_update = DocView.update
 
+local debugger = {
+  drawer_visible = nil,
+  state = nil,
+  instruction = nil,
+  last_exited = 0,
+  state = nil
+}
+
 -- This bit is for compatiblity between mod-version 3 and 4.
 local storage 
 local get_selection, set_selection
@@ -125,6 +135,42 @@ if rawget(_G, "MOD_VERSION_MAJOR") == 4 then
   storage = require "core.storage"
   get_selection = function(view, ...) return view:get_selection(...) end
   set_selection = function(view, ...) return view:set_selection(...) end
+
+  local treeview_on_context_menu = TreeView.on_context_menu
+  function TreeView:on_context_menu()
+    local t = treeview_on_context_menu(self)
+    table.insert(t.items, ContextMenu.DIVIDER)
+    table.insert(t.items, { text = "Run in Debugger", command = "treeview:run-debugger" })
+    return t
+  end
+  command.add(function(root_view)
+    local view = root_view.active_view
+    if view:is(TreeView) and view.item and view:item() ~= nil then
+      local info = system.get_file_info(view:item().abs_filename)
+      if info and info.type ~= "dir" then
+        local bytes = io.open(view:item().abs_filename, "rb"):read(32)
+        local probably_binary = false
+        for i = 1, #bytes do
+          if bytes:byte(i) >= 127 then
+            probably_binary = true
+          end
+        end
+        if probably_binary or bytes:find("#!") then
+          return true, view, view:item()
+        end
+      end
+    end
+  end, {
+    ["treeview:run-debugger"] = function(view, item)
+      core.command_view:enter("Arguments?", {
+        submit = function(text) 
+          debugger:start(item.abs_filename, text)
+        end,
+        text = config.target_binary_arguments or ""
+      })
+    end
+  })
+  
 else
   storage = {}
   function storage.load(module, key)
@@ -155,13 +201,6 @@ else
   set_selection = function(view, ...) return view.doc:set_selection(...) end
 end
 
-local debugger = {
-  drawer_visible = nil,
-  state = nil,
-  instruction = nil,
-  last_exited = 0,
-  state = nil
-}
 
 if not style.debugger then style.debugger = {} end
 style.debugger.breakpoint = style.debugger.breakpoint or { common.color "#ca3434" }
@@ -685,23 +724,27 @@ local function get_target_binary(binary)
   end
 end
 
+function debugger:start(binary, arguments)
+  debugger.last_start_time = system.get_time()
+  if debugger.terminal_view then debugger.terminal_view.terminal:clear() end
+  model:start(binary, arguments, function()
+    debugger:paused()
+  end, function()
+    debugger:exited()
+  end, function(line, source)
+    if debugger.terminal_view then
+      debugger.terminal_view:input(line .. "\r\n")
+    else
+      print(line)
+    end
+  end, config.plugins.debugger.backend)
+end
+
 command.add(function()
   return get_target_binary(config.target_binary) and system.get_file_info(get_target_binary(config.target_binary)) and model.state == "inactive"
 end, {
   ["debugger:start"] = function()
-    debugger.last_start_time = system.get_time()
-    if debugger.terminal_view then debugger.terminal_view.terminal:clear() end
-    model:start(get_target_binary(config.target_binary), config.target_binary_arguments, function()
-      debugger:paused()
-    end, function()
-      debugger:exited()
-    end, function(line, source)
-      if debugger.terminal_view then
-        debugger.terminal_view:input(line .. "\r\n")
-      else
-        print(line)
-      end
-    end, config.plugins.debugger.backend)
+    return debugger:start(get_target_binary(config.target_binary), config.target_binary_arguments)
   end
 })
 
@@ -851,6 +894,7 @@ if has_terminal then
     ["ctrl+shift+d"]       = "debugger:insert-run"
   }
 end
+
 
 if has_build then
   -- overwrite the build plugins' "play" toolbar button to activate the debugger, if this is a debug build.

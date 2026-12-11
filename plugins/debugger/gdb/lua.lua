@@ -5,7 +5,7 @@ local common = require "core.common"
 local style  = require "core.style"
 local config  = require "core.config"
 local json = require "libraries.json"
-local libluadebug = require "plugins.debugger.gdb.luadebug"
+local libluadebug, path = require "plugins.debugger.gdb.luadebug"
 local luadebug = {}
 luadebug.__index = luadebug
 
@@ -28,6 +28,7 @@ function luadebug:print(expr)
 end
 local amount = 0
 function luadebug:stacktrace() 
+  if self.state == "inactive" then return nil end
   if not self.saved_lua_stack then
     if self.parent.native.state == "running" then -- if gdb is continuing, then lua should be running and we can engage directly
       self.saved_lua_stack = self.client:stacktrace()
@@ -45,6 +46,7 @@ function luadebug:stacktrace()
 end
 
 function luadebug:demangle_stack(gdb_stack)
+  if self.state == "inactive" then return gdb_stack end
   -- there must be a pcallk somewhere in here for us to bother trying to demangle anything
   local has_pcallk = false
   local has_entrypoint = false
@@ -164,6 +166,60 @@ function luadebug:check_result()
     end
   end
   return result
+end
+
+function luadebug:prestart_commands()
+  self.state = "inactive"
+  local inject = not config.plugins.debugger.lua or config.plugins.debugger.lua.inject
+  if inject ~= false then
+    local has_pcallk = self.parent.native:function_address("lua_pcallk")
+    if has_pcallk then
+      local has_debug = self.parent.native:function_address("luaX_debug_inject")
+      if not has_debug then 
+        core.warn("Can't find lua debug library; injecting via shared library.")
+      end
+      if not has_debug or inject then
+        if PLATFORM == "Linux" then
+          self.parent.native:add_functional_breakpoint("*lua_pcallk", function(breakpoint)
+            self.parent.native:remove_breakpoint(breakpoint)
+            local debug_library_path = type(inject) == 'string' and inject or nil
+            if not debug_library_path then
+              for _, directory in ipairs({ USERDIR, DATADIR }) do
+                debug_library_path = directory .. PATHSEP .. "plugins" .. PATHSEP .. "debugger" .. PATHSEP .. "gdb" .. PATHSEP .. "luadebugstandalone.so"
+                if system.get_file_info(debug_library_path) then break end
+              end
+            end
+            if debug_library_path and system.get_file_info(debug_library_path) then
+              has_debug = self.parent.native:print('dlopen("' ..  debug_library_path .. '", 2)')
+            else
+              core.log_quiet("Unable to find luadebugstandalone.so; set config.plugins.debuger.lua.inject to a path.")
+            end
+            if has_debug then
+              self.parent.native:frame(1)
+              local L = self.parent.native:print("L")
+              if L then
+                local injection_result = self.parent.native:print('luaX_debug_inject(L)')
+                if tonumber(injection_result) == 0 then
+                  core.log("Successfully injected lua debug into running program.")
+                else
+                  core.warn("Error injecting lua debugger into L: %s.", injection_result)
+                end
+                self.parent.native:continue()
+              else
+                core.warn("Can't find L variable for injecting lua debugger.")
+              end
+            else
+              core.warn("Unable to load debug testing library: %s.", has_debug)
+            end
+          end)
+        else
+          core.warn("Not injecting lua debugging library on Windows. Use luaX_debug manually.")
+        end
+      else
+        core.log_quiet("Lua debugger detects luaX_debug_inject present; not automatically injecting.")
+      end
+    end
+  end
 end
 
 function luadebug:modify_start_arguments(args, options)
