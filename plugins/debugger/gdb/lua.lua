@@ -12,12 +12,12 @@ luadebug.__index = luadebug
 function luadebug.new(parent) return setmetatable({ _client = nil, parent = parent, breakpoints = {} }, luadebug) end
 function luadebug:name() return "lua" end
 function luadebug:should_engage(path) return path and path:find("%.lua$") end
-function luadebug:step_into() if self.client then self.state = "running" self.client:step_into() return self:check_result() end end
-function luadebug:step_over() if self.client then self.state = "running" self.client:step_over() return self:check_result() end end
-function luadebug:step_out() if self.client then self.state = "running" self.client:step_out() return self:check_result() end end
+function luadebug:step_into() if self.client then self.state = "stepping_into" self.client:step_into() return self:check_result() end end
+function luadebug:step_over() if self.client then self.state = "stepping_over" self.client:step_over() return self:check_result() end end
+function luadebug:step_out() if self.client then self.state = "stepping_out" self.client:step_out() return self:check_result() end end
 function luadebug:latch()  if self.client then if self.state ~= "latched" then self.state = "latched"  self.client:latch() end end end
 function luadebug:continue() if self.client then if self.state ~= "running" then self.state = "running" self.client:continue() end end end
-function luadebug:halt()  if self.client then if self.state ~= "stopped" then self.client:interrupt() return self:check_result() end end end
+function luadebug:halt() if self.state ~= "halting" and self.state ~= "stopped" then self.state = "halting" if self.client then self.client:interrupt() return self:check_result() end end end
 function luadebug:terminate() self.client:terminate() end
 function luadebug:frame(idx) self.frame_index = idx end
 function luadebug:skip_file(file)  end
@@ -94,19 +94,23 @@ function luadebug:remove_breakpoint(path, line)
 end
 
 function luadebug:check_result() 
+  local result
   if not self.client and (not self.last_check or (os.time() - self.last_check >= 1)) then 
     self.last_check = os.time()
     local client, err = libluadebug.client:new(true) 
     self.client = client
     if self.client then
-      self.client:recv()
+      result = self.client:recv(true)
       core.log_quiet("Established connection to lua debugger.")
       for path, v in pairs(self.breakpoints) do for line in pairs(v) do self.client:add_breakpoint(core.root_project():normalize_path(path), line) end end
-      self:continue()
-      return nil
+      if self.state ~= "halting" then
+        self:continue()
+        return nil
+      end
     end
+  elseif self.client then
+    result = self.client:recv() or nil
   end
-  local result = self.client and self.client:recv() or nil
   if result then
     if type(result) == 'string' then result = json.decode(result) result.type = "scripting" end
     if result.state then self.state = result.state end
@@ -122,17 +126,13 @@ function luadebug:check_result()
       self.saved_lua_stack = nil
       self.saved_context = nil
       self.parent.native:halt()
-      if not result['function'] then -- returning from; stepping out up to the most recent lua_p?callk?
-        local most_recent_pcallk = 1
+      if not result['function'] then -- returning from; stepping out up to the most recent lua_p?callk?, and returning control to gdb
+        local output
         while true do
           self.parent.native:step_out()
-          if most_recent_pcallk == 1 then
-            self.client:continue()
-          end
-          local result = self.parent.native:yield_until_result()
+          result, output = self.parent.native:yield_until_result()
           if result and result.state ~= "stopped" then return result end
           if result and result.state == "stopped" and result.details.frame.func:match("lua_p?callk?") then break end
-          most_recent_pcallk = most_recent_pcallk + 1
         end
         self.parent.native:step_out()
       else -- stepping into; adding a temporary breakpoint to the function at the specified address

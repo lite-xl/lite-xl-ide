@@ -151,7 +151,7 @@ function gdb.native:check_result(command)
     local stdout = self.parent.running_program:read_stdout()
     if stdout == nil then return false end
     if #stdout > 0 then
-      -- print("STDOUT", stdout)
+      print("STDOUT", stdout)
       self.stdout = self.stdout .. stdout
     end
     local s,e = self.stdout:find("\n%(gdb%)")
@@ -229,6 +229,7 @@ function gdb.native:check_bounds(result, output)
 end
 
 function gdb.native:cmd(command, delay)
+  print(command)
   self.parent.running_program:write(command .. "\n")
   local result, output = self:yield_until_result(command, delay) -- specifically the top level one because scripting could affect this
   return result, output
@@ -236,7 +237,7 @@ end
 function gdb.native:should_engage(path) return true end
 function gdb.native:step_into()  if self.parent.scripting then self.parent.scripting:halt() end  return self:check_bounds(self:cmd("step")) end
 function gdb.native:step_over()  if self.parent.scripting then self.parent.scripting:latch() end return self:check_bounds(self:cmd("next")) end
-function gdb.native:step_out() if self.parent.scripting then self.parent.scripting:latch() end self:frame(1) self:check_bounds(self:cmd("finish")) end
+function gdb.native:step_out() if self.parent.scripting then self.parent.scripting:latch() end self:frame(0) self:check_bounds(self:cmd("finish")) end
 function gdb.native:continue() if self.parent.scripting then self.parent.scripting:continue() end self.saved_stacktrace = nil self.saved_frame = nil return self:cmd("cont") end
 function gdb.native:frame(idx) if idx ~= self.saved_frame then self.saved_frame = idx  return self:cmd("f " .. idx) end end
 function gdb.native:skip_file(file) return self:cmd("skip -gfi " .. file) end
@@ -359,6 +360,7 @@ function gdb:yield_until_stopped(delay)
     end
     coroutine.yield(delay or 0)
   end
+  print("STATES", self.native.state, self.scripting.state)
   if self.native.state == "inactive" then
     if self.scripting then 
       self.scripting.state = "inactive" 

@@ -118,11 +118,13 @@ static int recv_run_command(lua_State* L, lua_debug_server_info* info, int block
     info->state = STATE_STOPPED;
   }
   if (buffer) {
-    // logger("COMMAND: %s\n", buffer);
+    logger("COMMAND: %s\n", buffer);
     if (luaL_dostring(L, buffer)) {
+      logger("ERROR\n");
       lua_debug_server_send(info, "{\"error\":\"%s\"}", lua_tostring(L, -1));
       lua_pop(L, 1);
     }
+    logger("WTF: %d\n", info->state);
     free(buffer);
     return 1;
   }
@@ -140,7 +142,9 @@ static void transition_to_c(lua_State* L, lua_debug_server_info* info, lua_Debug
   } else {
     lua_debug_server_send(info, "{\"context\":%u,\"state\":\"transition\",\"source\":\"%s\",\"line\":%d}", info->line_function_id, current_context->source, current_context->currentline);
   }
+  logger("TRANSITION RECV EMPTY COMMAND");
   recv_run_command(L, info, 1); // should receive an empty string to indicate the parent program is ready
+  logger("TRANSITION FINISH RECV EMPTY COMMAND");
 }
 
 static int is_c_above(lua_State* L, lua_debug_server_info* info) {
@@ -194,7 +198,7 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
   if (current_context->event == LUA_HOOKLINE)
     info->line_function_id = current_function_id;
   do {
-    // logger("EVENT %6s [C: %u, P: %u, I: %u, L: %u] %s %d %d %d\n", event_name(current_context->event), current_function_id, parent_function_id, info->interacted_function_id, info->line_function_id, current_context->source, current_context->currentline, info->state, info->has_breakpoints);
+    logger("EVENT %6s [C: %u, P: %u, I: %u, L: %u] %s %d %d %d\n", event_name(current_context->event), current_function_id, parent_function_id, info->interacted_function_id, info->line_function_id, current_context->source, current_context->currentline, info->state, info->has_breakpoints);
     if (info->state == STATE_LATCH_FALLING && current_context->event == LUA_HOOKLINE) 
       stop_execution(info, current_context);
     switch (info->state) {
@@ -209,6 +213,8 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
             return;
           }
           info->has_breakpoints = -1; 
+          stop_execution(info, current_context);
+          lua_sethook(L, lua_debug_server_debughook, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE, 0);
         }
       } break;
       case STATE_CONTINUING: break;
@@ -263,10 +269,15 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
     }
     if (info->nodefd) {
       do {
-        if (!recv_run_command(L, info, info->state == STATE_STOPPED))
+        logger("BEFORE RECEIVE: %d\n", info->state);
+        if (recv_run_command(L, info, info->state == STATE_STOPPED && current_context->event == LUA_HOOKLINE) == 0) {
+          logger("BREAK\n");
           break;
+        }
+        logger("AFTER RECEIVE: %d\n", info->state);
       } while (info->state != STATE_STOPPED);
     }
+    logger("STATE: %d %d\n", info->state, STATE_LATCHED);
     if (info->state == STATE_LATCHED) {
       // if we are latched, that means change to paused if we're receiving a return from C, but changed to running if we're calling from C.
       if (current_context->event == LUA_HOOKRET) {
@@ -276,7 +287,7 @@ static void lua_debug_server_debughook(lua_State* L, lua_Debug *current_context)
         info->state = STATE_RUNNING;
       }
     }
-  } while (info->state == STATE_STOPPED);
+  } while (info->state == STATE_STOPPED && current_context->event == LUA_HOOKLINE);
   if (info->state == STATE_CONTINUING) 
     info->state = STATE_RUNNING;
 }
@@ -304,6 +315,8 @@ static int lua_debug_server_interrupt(lua_State* L) {
   lua_getstack(L, 2, &ar);
   lua_getinfo(L, "Sln", &ar);
   stop_execution(info, &ar);
+  lua_sethook(L, lua_debug_server_debughook, LUA_MASKCALL | LUA_MASKRET | LUA_MASKLINE, 0);
+  return 0;
 }
 static int lua_debug_server_write(lua_State* L) { lua_debug_server_send(lua_debug_server_toinfo(L, 1), "%s", lua_tostring(L, 2));  return 0; }
 static int lua_debug_server_terminate(lua_State* L) { exit(0); return 0; }
